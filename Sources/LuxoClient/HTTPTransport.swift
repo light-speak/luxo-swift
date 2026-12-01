@@ -237,7 +237,9 @@ public final class HTTPTransport<Backend: HTTPBackend>: Transport, @unchecked Se
         let callback = RefreshCallback(transport: self, call: handler)
         refresh.task = Task { [callback] in
             guard callback.transport?.mayStartRefresh(refresh) == true else { return }
-            let token = await HTTPRefreshContext.$current.withValue(refresh, operation: callback.call)
+            let token = await HTTPRefreshContext.$current.withValue(refresh) {
+                await callback.call()
+            }
             callback.transport?.finishRefresh(refresh, token: token, cancelled: Task.isCancelled)
         }
         return nil

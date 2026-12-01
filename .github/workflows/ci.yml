@@ -83,6 +83,29 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
+  runtime-swift-6-4:
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Type-check runtime on minimum deployment targets
+        run: |
+          set -euo pipefail
+          swiftc --version
+          ios_sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
+          macos_sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
+          swiftc -typecheck -module-name LuxoClient -swift-version 6 -warnings-as-errors -strict-concurrency=complete \
+            -target arm64-apple-ios15.0 -sdk "$ios_sdk_path" Sources/LuxoClient/*.swift
+          for arch in arm64 x86_64; do
+            swiftc -typecheck -module-name LuxoClient -swift-version 6 -warnings-as-errors -strict-concurrency=complete \
+              -target "$arch-apple-macos13.0" -sdk "$macos_sdk_path" Sources/LuxoClient/*.swift
+          done
+
   thread-sanitizer:
     runs-on: macos-26
     timeout-minutes: 30
