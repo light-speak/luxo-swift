@@ -164,6 +164,11 @@ func buildXcode(_ arguments: ArraySlice<String>) throws {
 
 do {
     switch CommandLine.arguments.dropFirst().first {
+    case "check-toolchain":
+        guard CommandLine.arguments.count == 3 else {
+            throw CommandFailure.usage("LuxoAnalyze check-toolchain <swiftc>")
+        }
+        try SelectionBuild.checkToolchain(compiler: CommandLine.arguments[2])
     case "build": try build(CommandLine.arguments.dropFirst(2))
     case "prepare-build": try build(CommandLine.arguments.dropFirst(2), prepareOnly: true)
     case "prepare-xcode": try prepareXcode(CommandLine.arguments.dropFirst(2))
@@ -174,6 +179,15 @@ do {
     default:
         throw CommandFailure.usage("Use LuxoAnalyze package or build. API-wide hints are not a build integration.")
     }
+} catch SelectionBuild.Failure.incompatibleCompiler(let current) {
+    let message = """
+        Luxo automatic field selection requires \(SelectionBuild.compilerVersion).
+        Detected \(current).
+        Switch toolchains or use a regular build with explicit select: arguments.
+
+        """
+    FileHandle.standardError.write(Data(message.utf8))
+    exit(1)
 } catch {
     FileHandle.standardError.write(Data("Luxo selection build failed: \(error)\n".utf8))
     exit(1)

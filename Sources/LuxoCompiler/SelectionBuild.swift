@@ -45,6 +45,24 @@ public enum SelectionBuild {
         let data = try Data(contentsOf: manifest)
         let declaration = try JSONDecoder().decode(SelectionManifest.self, from: data)
         try declaration.validate()
+        try withCompilerProcess(in: workspace) { process in
+            let prepared = try prepare(
+                workspace: workspace, data: data, declaration: declaration, arguments: arguments, compiler: compiler,
+                process: process)
+            _ = try process.run(compiler, prepared.arguments + ["-vfsoverlay", prepared.overlay.path])
+        }
+    }
+
+    package static func checkToolchain(compiler: String) throws {
+        let workspace = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).resolvingSymlinksInPath()
+        try withCompilerProcess(in: workspace) { process in
+            _ = try checkedTarget(compiler: compiler, process: process)
+        }
+    }
+
+    private static func withCompilerProcess(
+        in workspace: URL, _ body: (SelectionCompilerProcess) throws -> Void
+    ) throws {
         let scratch = workspace.appendingPathComponent(".tmp/luxo-selection-\(UUID().uuidString)")
         let fm = FileManager.default
         guard
@@ -55,11 +73,15 @@ public enum SelectionBuild {
         }
         try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: scratch) }
-        let process = SelectionCompilerProcess(workspace: workspace, scratch: scratch)
-        let prepared = try prepare(
-            workspace: workspace, data: data, declaration: declaration, arguments: arguments, compiler: compiler,
-            process: process)
-        _ = try process.run(compiler, prepared.arguments + ["-vfsoverlay", prepared.overlay.path])
+        try body(SelectionCompilerProcess(workspace: workspace, scratch: scratch))
+    }
+
+    static func checkedTarget(compiler: String, process: SelectionCompilerProcess) throws -> String {
+        let info = try JSONDecoder().decode(TargetInfo.self, from: process.run(compiler, ["-print-target-info"]))
+        guard info.compilerVersion == compilerVersion else {
+            throw Failure.incompatibleCompiler(info.compilerVersion)
+        }
+        return info.target.triple
     }
 
     static func prepare(
@@ -75,10 +97,8 @@ public enum SelectionBuild {
         }
         let invocation = try SelectionCompilerInvocation(
             arguments: arguments, workspace: workspace, defaultModule: declaration.module)
-        let target = try JSONDecoder().decode(TargetInfo.self, from: process.run(compiler, ["-print-target-info"]))
-        guard target.compilerVersion == compilerVersion else {
-            throw Failure.incompatibleCompiler(target.compilerVersion)
-        }
+        // The actual build command can select a different compiler from the preflight.
+        let target = try checkedTarget(compiler: compiler, process: process)
         let snapshots = try snapshot(invocation.sources, in: scratch)
         let sources = snapshots.map(\.copy.path)
         if bootstrapModule && invocation.module == declaration.module {
@@ -90,7 +110,7 @@ public enum SelectionBuild {
                 ])
         }
         let catalog = try catalog(
-            data: data, declaration: declaration, invocation: invocation, process: process, target: target.target.triple
+            data: data, declaration: declaration, invocation: invocation, process: process, target: target
         )
         let rewritten = try analyze(
             snapshots, invocation: invocation, catalog: catalog, process: process, compiler: compiler)
