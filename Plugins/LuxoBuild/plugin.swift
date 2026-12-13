@@ -7,6 +7,10 @@ struct LuxoBuildPlugin: CommandPlugin {
         case commandFailed(Int32), invalidArguments, buildFailed(String), missingArtifact, outputExists
     }
 
+    private struct ToolDiagnostic: Error, CustomStringConvertible {
+        let description: String
+    }
+
     func performCommand(context: PluginContext, arguments: [String]) async throws {
         let options = try parse(arguments)
         guard let manifest = options["--manifest"], let product = options["--product"],
@@ -18,6 +22,8 @@ struct LuxoBuildPlugin: CommandPlugin {
         let workspace = context.package.directoryURL.standardizedFileURL.resolvingSymlinksInPath()
         let output = URL(fileURLWithPath: destination, relativeTo: workspace).standardizedFileURL
         guard !FileManager.default.fileExists(atPath: output.path) else { throw Failure.outputExists }
+        let compiler = try context.tool(named: "swiftc")
+        _ = try runTool(context: context, arguments: ["check-toolchain", compiler.url.path], diagnosticsOnly: true)
         var parameters = PackageManager.BuildParameters(configuration: configuration)
         let initial = try packageManager.build(.product(product), parameters: parameters)
         let artifact = try executable(initial, product: product)
@@ -49,18 +55,26 @@ struct LuxoBuildPlugin: CommandPlugin {
                 ]))
     }
 
-    private func runTool(context: PluginContext, arguments: [String]) throws -> String {
+    private func runTool(context: PluginContext, arguments: [String], diagnosticsOnly: Bool = false) throws -> String {
         let tool = try context.tool(named: "LuxoAnalyze")
         let process = Process()
         let output = Pipe()
         process.executableURL = tool.url
+        process.currentDirectoryURL = context.package.directoryURL
         process.arguments = arguments
         process.standardOutput = output
+        // Other commands return a path on stdout, so keep their diagnostics separate.
+        if diagnosticsOnly { process.standardError = output }
         try process.run()
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw Failure.commandFailed(process.terminationStatus) }
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard process.terminationStatus == 0 else {
+            if diagnosticsOnly && !text.isEmpty { throw ToolDiagnostic(description: text) }
+            throw Failure.commandFailed(process.terminationStatus)
+        }
+        if diagnosticsOnly && !text.isEmpty { Diagnostics.warning(text) }
+        return text
     }
 
     private func modules(context: PluginContext, product: String) throws -> [String] {

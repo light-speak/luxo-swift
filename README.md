@@ -108,16 +108,22 @@ Pass these to the generated API's `filters` / `sorters` arguments. Int filters u
 
 ## Install
 
-Requires Swift 6.3 or later and compiles in Swift 6 language mode. The field
-analyzer uses SwiftSyntax 603; deployment minimums remain iOS 15 and macOS 13.
+| Build path | Compiler requirement |
+| --- | --- |
+| SDK runtime with explicit `select:` / SDK 运行库与显式选字段 | Swift 6.3+ (Swift 6 language mode), iOS 15+ or macOS 13+ |
+| Automatic field selection / 自动字段推断 | Exactly `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)` |
 
-需要 Swift 6.3 或更新版本，使用 Swift 6 语言模式；字段分析器使用 SwiftSyntax 603。
-工具链升级不提高设备最低版本，仍为 iOS 15 / macOS 13。
+Check `compilerVersion` in `swiftc -print-target-info` before using [automatic selection](#call-site-field-selection).
+The analyzer uses SwiftSyntax 603 and depends on the compiler's AST format. With any other build,
+use ordinary `swift build` or Xcode and pass `select:` explicitly on generated calls.
+
+使用自动推断前，请核对 `swiftc -print-target-info` 中的 `compilerVersion`。分析器依赖特定编译器
+的 AST 格式，即使版本号同为 6.3.3，构建号也必须一致。其他兼容工具链可用常规 `swift build`
+或 Xcode 构建，在调用生成的客户端时显式传入 `select:`。
 
 ### Swift Package Manager
 
-The following exact version is prepared for the unreleased `1.0.0-beta.1`
-candidate. It becomes installable once the matching release tag is published.
+Pin the SDK to a published release.
 
 ```swift
 // Package.swift
@@ -425,8 +431,10 @@ Immutable local aliases, nested `Selected.requireValue()` access, array indexing
 `map`/`forEach`, `for-in`, and inline subscription handlers are supported. Passing
 an entire model to an opaque function, mutable model bindings, function references,
 or unsupported data-flow constructs require explicit selection; there is no
-implicit select-all fallback. The compiler AST is pinned to the tested Apple Swift
-6.3.3 toolchain and mismatched versions fail explicitly.
+implicit select-all fallback. The plugin checks the [exact compiler build](#install)
+before building your product, then verifies each compiler used to prepare the overlay.
+SwiftPM may first build the plugin and its analysis tool. In `1.0.0-beta.1`, the
+version check runs only during overlay preparation.
 
 The legacy `SelectAnalyzer.buildHints()` and `generateHintsFile()` API-wide hints are removed before beta.1. Use the call-site build integration described here; selections from separate calls must not be merged by API name.
 
