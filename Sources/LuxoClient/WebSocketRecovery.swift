@@ -46,6 +46,10 @@ final class WebSocketRecoverySession: @unchecked Sendable {
 
     var active: Bool { lock.withLock { pending != nil } }
 
+    // A disconnect can already have delivered the terminal to the observer
+    // after the ACK. Only account replacement or explicit closure silences it.
+    var ownsAccount: Bool { account != nil }
+
     func beginReconnect() -> WebSocketWait {
         let wait = WebSocketWait()
         lock.withLock { reconnect = wait }
@@ -160,8 +164,13 @@ private final class ResumableStream<Cursor: Sendable, Value: Sendable>: @uncheck
         lifetime = owner
         lock.withLock { current = attempt }
         do {
-            try await open(attempt)
+            try await withTaskCancellationHandler {
+                try await open(attempt)
+            } onCancel: {
+                owner.stop()
+            }
             try Task.checkCancellation()
+            guard session.ownsAccount else { throw CancellationError() }
             return { owner.stop() }
         } catch {
             owner.stop()
@@ -188,9 +197,13 @@ private final class ResumableStream<Cursor: Sendable, Value: Sendable>: @uncheck
         try Task.checkCancellation()
         guard session.active else { throw CancellationError() }
         let events = StreamObserver(
-            acceptsSession: { [weak self] session in
-                guard let self else { return false }
-                return self.session === session && self.lock.withLock { self.current === attempt }
+            claimSubscription: { [weak self] session, stop in
+                guard let self, self.session === session else { return false }
+                return self.lock.withLock {
+                    guard self.current === attempt, self.unsubscribe == nil else { return false }
+                    self.unsubscribe = stop
+                    return true
+                }
             },
             onComplete: { [weak self] in self?.finish(attempt, error: nil) },
             onError: { [weak self] in self?.finish(attempt, error: $0) })
@@ -214,9 +227,11 @@ private final class ResumableStream<Cursor: Sendable, Value: Sendable>: @uncheck
     }
 
     private func finish(_ attempt: Attempt, error: LuxoError?, fromSetup: Bool = false) {
+        var previous: Cancel?
         let notify = lock.withLock {
             guard current === attempt else { return false }
             current = nil
+            previous = unsubscribe
             unsubscribe = nil
             recovery = nil
             guard !fromSetup, error?.name == "ServiceRestart", error?.code == 503, restarts < 5 else {
@@ -230,6 +245,10 @@ private final class ResumableStream<Cursor: Sendable, Value: Sendable>: @uncheck
             current = next
             return false
         }
+        // The factory may have failed after the transport installed the
+        // subscription. Run cleanup and release user captures outside the lock.
+        if fromSetup { previous?() }
+        withExtendedLifetime(previous) {}
         guard notify else { return }
         lifetime?.stop()
         guard let terminal = session.terminal(error) else { return }

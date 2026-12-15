@@ -202,37 +202,50 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         LuxoError(code: 0, message: "WebSocket changed while waiting", name: "CancelledError")
     }
 
+    private struct CredentialChange {
+        let waiting: WebSocketWait?
+        let refresh: Task<Void, Never>?
+        let retired: (LuxoWebSocketTask, RetiredConnection)?
+    }
+
+    private func replaceTokenLocked(_ token: String) -> CredentialChange? {
+        // Reapplying the current token leaves an in-flight renewal alone.
+        if self.token == token {
+            if renewal == nil { authenticationError = nil }
+            return nil
+        }
+        self.token = token
+        authenticationError = nil
+        let (waiting, refresh) = removeRenewalLocked()
+        var retired: (LuxoWebSocketTask, RetiredConnection)?
+        if let socket = task {
+            task = nil
+            reconnectAttempt = 0
+            reconnectWork?.cancel()
+            reconnectWork = nil
+            retired = (socket, removePendingLocked())
+        }
+        return CredentialChange(waiting: waiting, refresh: refresh, retired: retired)
+    }
+
     public func setToken(_ token: String) {
         sendOrder.withLock {
-            let (renewal, refresh, retired, changed) = lock.withLock {
-                let changed = self.token != token
-                self.token = token
-                authenticationError = nil
-                let (renewal, refresh) = removeRenewalLocked()
-                var retired: (LuxoWebSocketTask, RetiredConnection)?
-                if changed, let socket = task {
-                    task = nil
-                    reconnectAttempt = 0
-                    reconnectWork?.cancel()
-                    reconnectWork = nil
-                    retired = (socket, removePendingLocked())
-                }
-                return (renewal, refresh, retired, changed)
-            }
-            if changed { invalidateRecovery() }
-            refresh?.cancel()
-            if let (socket, waiting) = retired {
+            guard let change = lock.withLock({ replaceTokenLocked(token) }) else { return }
+            invalidateRecovery()
+            change.refresh?.cancel()
+            if let (socket, waiting) = change.retired {
                 socket.cancel(with: .goingAway, reason: nil)
                 let error = LuxoError(code: 0, message: "WebSocket credentials changed", name: "CancelledError")
                 finishPending(waiting, error: error)
                 openConnection()
                 notifyDisconnected(waiting.observers, error: error)
-            } else if renewal != nil {
+            } else if change.waiting != nil {
                 openConnection()
             }
-            renewal?.finish(changed ? .failure(Self.cancelledHandoff) : .success(()))
+            change.waiting?.finish(.failure(Self.cancelledHandoff))
         }
     }
+
     public func setMode(_ mode: TransportMode) { lock.withLock { self.mode = mode } }
     public func setSchema(_ schema: [String: APISchema]) throws {
         try validateRuntimeSchemaIDs(schema)
@@ -393,12 +406,14 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
                     api, params: params, subscription: true, attempt: attempt, admission: admission)
                 let timer = try lock.withLock {
                     try validateRequestLocked(request.context, attempt: attempt, admission: admission)
-                    // The factory can suspend or hop to an independent task.
-                    // Check both its account and its attempt at the final send.
-                    if let accepts = observer?.acceptsSession, !accepts(recovery?.session) {
+                    let id = request.context.id
+                    // The factory can suspend even after receiving the ACK.
+                    // Claim cleanup before sending, while the account and ID are fixed.
+                    if let claim = observer?.claimSubscription,
+                        !claim(recovery?.session, { [weak self] in self?.unsubscribe(id) })
+                    {
                         throw CancellationError()
                     }
-                    let id = request.context.id
                     attempt.id = id
                     let timer = subscriptionTimeout(id, api: api)
                     subscriptions[id] = Subscription(
@@ -944,8 +959,15 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
             guard let waiting else { return }
             socket.cancel(with: .goingAway, reason: nil)
             finishPending(waiting, error: error, subscriptionError: subscriptionError)
-            if subscriptionError.name != "ServiceRestart" { invalidateRecovery(subscriptionError) }
-            if expired { beginRenewal() } else { scheduleReconnect() }
+            if expired {
+                beginRenewal()
+                // Keep only unsent drain waiters through a same-account refresh.
+                // Pending writes and acknowledged subscriptions stay retired.
+                if !lock.withLock({ drain != nil && renewal != nil }) { invalidateRecovery(subscriptionError) }
+            } else {
+                if subscriptionError.name != "ServiceRestart" { invalidateRecovery(subscriptionError) }
+                scheduleReconnect()
+            }
             notifyDisconnected(waiting.observers, error: subscriptionError)
         }
     }
@@ -998,6 +1020,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
             guard let state else { return }
             state.0?.cancel()
             if let error = state.1 {
+                invalidateRecovery(error)
                 waiting.finish(.failure(error))
             } else {
                 openConnection(); waiting.finish(.success(()))
