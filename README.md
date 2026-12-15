@@ -258,19 +258,36 @@ old calls and subscriptions terminate and are never replayed. Renewal timeout or
 failure stops reconnecting with expired credentials. Closing the transport or
 calling `setToken` invalidates late renewal results.
 
+The SDK reserves the WebSocket query parameter `luxo_drain=1`. A compatible
+Luvia gateway can announce a rollout using a one-byte Binary `0x20` control
+message in both JSON and Binary mode. The client stops sending new calls and
+subscriptions on that socket, acknowledges with `0x21` and keeps reading
+in-flight replies. New work waits for `1012` and a shared replacement connection.
+The wait counts against each request's timeout. Cancelling one waiter leaves
+other requests alone. If the gateway never closes, the SDK retires the old
+socket after the configured timeout (30 s by default), reports `TimeoutError`
+and reconnects without replaying requests or subscriptions. Account changes
+and explicit closure cancel queued work. Older servers can ignore the parameter.
 
-Connections reconnect with exponential backoff (1s → 2s → 4s → ... → 30s max).
-Interrupted subscriptions terminate; callers decide whether to subscribe again:
+The first `connect()` starts immediately. Reconnects use jittered exponential
+backoff (0.5–1 s, then 1–2 s, doubling up to 15–30 s). An ordinary
+`subscribe` ends on disconnect. Its observer can distinguish a planned restart.
 
 ```swift
 let ws = try WebSocketTransport(
-    url: "wss://api.example.com/ws",
+    url: "wss://api.example.com/luvia",
     token: "jwt-token"
 )
 ws.connect()
 let observer = StreamObserver(
     onComplete: { print("Stream completed") },
-    onError: { error in print("Stream failed: \(error)") }
+    onError: { error in
+        if error.name == "ServiceRestart", error.code == 503 {
+            print("Interrupted by a service restart")
+        } else {
+            print("Stream failed: \(error)")
+        }
+    }
 )
 let unsubscribe = try await ws.subscribe("postCreated", decoder: { $0 }, observer: observer) { value in
     print("Received: \(value)")
@@ -283,10 +300,13 @@ Each subscription has an independent UInt64 identity, including concurrent
 subscriptions to the same API. JSON preserves the exact decimal ID; Binary uses
 the `0x10`–`0x16` subscription frames. Cancel the returned `@Sendable` closure,
 not an API name. Cancelling setup or waiting past its timeout sends an unsubscribe
-for that ID. A disconnect or explicit connection replacement removes all old
-subscriptions: established observers receive one `NetworkError`, and pending
-subscription setup throws `NetworkError` without also notifying its observer.
-Ordinary pending calls retain their existing `ConnectionError` behavior.
+for that ID. Gateway close code `1012` interrupts all streams on that socket with
+`ServiceRestart` (503). A module restart can send the same error as a terminal
+frame for one stream while others on the socket continue. Ordinary network
+loss or explicit connection replacement produces `NetworkError`. Before ACK,
+a connection error throws from setup without notifying the observer. In-flight
+ordinary calls still fail with `ConnectionError` on network loss or a gateway
+restart. A write may already have taken effect. The SDK never replays it.
 An unparseable JSON message, invalid root or malformed Unicode instead closes
 the connection with `ParseError` for all pending calls/setup and established
 streams. No ID is guessed from a damaged document. Invalid Binary frame tags,
@@ -295,10 +315,49 @@ A successful Binary ACK with trailing bytes and a valid ID fails only that
 subscription with `ParseError`; valid late or retired IDs remain ignored.
 A valid envelope with bad business data still fails only its subscription with
 `DecodeError`.
-Reconnection restores only the connection, never replays subscriptions, and does
-not recover missed events. Create a new subscription explicitly after recovery;
-old cancellation closures cannot cancel it. This pre-release wire requires
-matching server and SDK versions; retired subscription frames are not accepted.
+Each new subscription uses a fresh ID. Older cancellation closures cannot cancel
+it. Use matching SDK and server versions for this pre-release protocol.
+
+#### Resume from an application checkpoint
+
+Use `subscribeResumable` only if the API supports replay from a durable cursor.
+The example assumes that `watch(after:)` returns events after the saved offset.
+Persist the offset **after** applying an event and handle duplicates. The SDK
+does not persist data, infer checkpoints or guarantee gap-free delivery.
+
+```swift
+func watch(
+    ws: WebSocketTransport,
+    loadOffset: @escaping @Sendable () async throws -> Int64,
+    apply: @escaping SubscriptionHandler<TransportPayload>,
+    observer: StreamObserver
+) async throws -> (@Sendable () -> Void) {
+    try await ws.subscribeResumable(
+        cursor: loadOffset,
+        observer: observer,
+        subscribe: { offset, events, receive in
+            try await ws.subscribe(
+                "watch", decoder: { $0 }, params: ["after": .int(offset)],
+                observer: events, handler: receive)
+        },
+        handler: apply)
+}
+```
+
+The factory can call a generated subscription method on the same transport.
+Forward `events` and `receive` unchanged, keeping the factory free of writes.
+The helper reads the cursor before the first subscription and each recovery.
+Make cursor reads cancellation-aware and set a timeout on any external I/O.
+Only an acknowledged stream ending with `ServiceRestart` (503) can resume.
+Recovery waits for the shared connection and uses jitter even for a module
+restart. Five consecutive recoveries are allowed. Delivery of data resets
+the limit. A failed setup, cursor error, normal end or other error stops recovery.
+Initial failures throw. Later failures reach the observer. **Keep the returned
+closure alive** for the lifetime of a resumable stream. Calling or releasing it
+also cancels pending recovery. Closing, replacing the connection or changing
+credentials invalidates the old recovery.
+
+#### Stream termination
 
 The optional `StreamObserver` receives normal completion (`$end` / `0x15`) or a
 post-ACK business error (`$end` / `0x16`), preserving raw JSON numbers in error data.
@@ -744,6 +803,21 @@ against frozen pre-fix decoders; it excludes network I/O and fixture creation.
 桥接优化尚未消除全部校验成本，性能验收仍未通过。
 `--errors` 单独对照最小/完整 JSON、Binary 错误响应与修复前冻结实现，
 不计网络及 fixture 构造时间。
+
+Run the ordinary and resumable subscription comparison from the repository
+root in Bash or Zsh. It measures local message dispatch and subscribe/ACK/cancel
+with a constant checkpoint, excluding network and storage I/O.
+
+```bash
+mkdir -p .tmp
+swiftc -module-name LuxoClient -swift-version 6 -O -whole-module-optimization \
+  -warnings-as-errors -parse-as-library Sources/LuxoClient/*.swift \
+  Benchmarks/{TransportMetadata,WebSocketSubscriptions,WebSocketFixtures,LegacyWebSocketTransport}.swift \
+  Benchmarks/{PreTerminalWebSocketTransport,PreTerminalJSONEnvelope,JSONEnvelopes,DateTimeBenchmark}.swift \
+  Benchmarks/{FieldMaskBenchmark,SchemaRegistration,JSONParameterBenchmark,ErrorResponses}.swift \
+  Benchmarks/{TypedInputs,WebSocketFrames,LegacyJSONReader}.swift -o .tmp/stream-benchmark
+.tmp/stream-benchmark --stream-recovery
+```
 
 ### Live Go interoperability / 真实 Go 联测
 

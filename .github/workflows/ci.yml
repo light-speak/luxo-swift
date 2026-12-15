@@ -113,7 +113,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Test transport concurrency
-        run: swift test --sanitize=thread --filter 'TransportTests|WebSocketSubscriptionTests|WebSocketTerminalTests'
+        run: swift test --sanitize=thread --filter 'TransportTests|WebSocketSubscriptionTests|WebSocketTerminalTests|WebSocketRecoveryTests|WebSocketDrainTests'
 
       - uses: actions/setup-go@v7
         with:

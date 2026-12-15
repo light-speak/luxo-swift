@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/light-speak/luxo/pkg/lux/luvia"
 	"github.com/light-speak/luxo/pkg/lux/rpc"
 	"github.com/light-speak/luxo/pkg/lux/schema"
+	"nhooyr.io/websocket"
 )
 
 const identityID, watchID = 7, 8
@@ -199,12 +201,90 @@ func renewalEndpoints(cfg *auth.Config, gateway, backend *api.Router, started *a
 		}
 		fmt.Fprint(w, access)
 	})
+	// An isolated peer exercises how URLSession exposes the 1012 control frame.
+	mux.HandleFunc("GET /restart", restartStream)
+	mux.HandleFunc("GET /drain", drainSocket)
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"started":%d,"gateway":%d,"backend":%d}`, started.Load(),
 			gateway.Streams.SubCount("watch"), backend.Streams.SubCount("watch"))
 	})
 	return mux
+}
+
+func restartStream(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	kind, body, err := conn.Read(ctx)
+	var request struct {
+		Watch string `json:"$sub"`
+		ID    int    `json:"$id"`
+		After *int   `json:"after"`
+	}
+	if err != nil || kind != websocket.MessageText || json.Unmarshal(body, &request) != nil || request.Watch != "watch" {
+		return
+	}
+	send := func(text string) bool { return conn.Write(ctx, websocket.MessageText, []byte(text)) == nil }
+	switch {
+	case request.ID == 1 && (request.After == nil || *request.After == 0):
+		if !send(`{"$sub":1,"ok":true}`) {
+			return
+		}
+		if request.After != nil && !send(`{"$stream":1,"data":7}`) {
+			return
+		}
+		conn.Close(websocket.StatusServiceRestart, "service restarting")
+	case request.ID == 2 && request.After != nil && *request.After == 7:
+		if send(`{"$sub":2,"ok":true}`) && send(`{"$stream":2,"data":8}`) && send(`{"$end":2,"ok":true}`) {
+			_, _, _ = conn.Read(ctx)
+		}
+	}
+}
+
+func drainSocket(w http.ResponseWriter, r *http.Request) {
+	drain := r.URL.Query()["luxo_drain"]
+	if len(drain) != 1 || drain[0] != "1" {
+		http.Error(w, "expected drain negotiation", http.StatusBadRequest)
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	kind, data, err := conn.Read(ctx)
+	var call struct {
+		API string `json:"$api"`
+		ID  int    `json:"$id"`
+	}
+	if err != nil || kind != websocket.MessageText || json.Unmarshal(data, &call) != nil || call.API != "echo" {
+		return
+	}
+	switch call.ID {
+	case 1:
+		if conn.Write(ctx, websocket.MessageBinary, []byte{0x20}) != nil {
+			return
+		}
+		kind, ack, err := conn.Read(ctx)
+		if err != nil || kind != websocket.MessageBinary || len(ack) != 1 || ack[0] != 0x21 {
+			return
+		}
+		if conn.Write(ctx, websocket.MessageText, []byte(`{"$id":1,"data":7}`)) != nil {
+			return
+		}
+		conn.Close(websocket.StatusServiceRestart, "service restarting")
+	case 2:
+		if conn.Write(ctx, websocket.MessageText, []byte(`{"$id":2,"data":8}`)) == nil {
+			_, _, _ = conn.Read(ctx)
+		}
+	}
 }
 
 func serveFixture(handler http.Handler, gateway, backend *api.Router) error {

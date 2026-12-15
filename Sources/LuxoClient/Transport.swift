@@ -22,13 +22,22 @@ public typealias SubscriptionHandler<Value> = @Sendable (Value) -> Swift.Void
 
 /// Optional terminal notifications; an explicit cancellation is silent.
 public final class StreamObserver: Sendable {
+    let acceptsSession: (@Sendable (WebSocketRecoverySession?) -> Bool)?
     public let onComplete: (@Sendable () -> Void)?
     public let onError: (@Sendable (LuxoError) -> Void)?
 
-    public init(
+    public convenience init(
         onComplete: (@Sendable () -> Void)? = nil,
         onError: (@Sendable (LuxoError) -> Void)? = nil
     ) {
+        self.init(acceptsSession: nil, onComplete: onComplete, onError: onError)
+    }
+
+    init(
+        acceptsSession: (@Sendable (WebSocketRecoverySession?) -> Bool)?,
+        onComplete: (@Sendable () -> Void)?, onError: (@Sendable (LuxoError) -> Void)?
+    ) {
+        self.acceptsSession = acceptsSession
         self.onComplete = onComplete
         self.onError = onError
     }

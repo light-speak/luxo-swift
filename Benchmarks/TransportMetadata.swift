@@ -48,6 +48,10 @@ enum TransportMetadataBenchmark {
                 return
             }
         #endif
+        if CommandLine.arguments.contains("--stream-recovery") {
+            try await WebSocketSubscriptionBenchmark.runRecovery()
+            return
+        }
         if CommandLine.arguments.contains("--stream-terminals") {
             try await WebSocketSubscriptionBenchmark.runTerminals()
             return

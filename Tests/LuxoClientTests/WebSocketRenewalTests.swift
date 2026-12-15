@@ -226,6 +226,37 @@ final class WebSocketRenewalTests: XCTestCase {
         }
     }
 
+    func testAccountReplacementCancelsRequestsWaitingForExpiredCredentials() async throws {
+        let old = MockWebSocketTask(), fresh = MockWebSocketTask()
+        let transport = try WebSocketTransport(
+            url: "ws://localhost/test", token: "old", timeout: 1,
+            session: MockWebSocketSession(sockets: [old, fresh]))
+        defer { transport.close() }
+        let gate = RenewalTestGate()
+        let started = expectation(description: "refresh pending")
+        transport.onTokenExpired = {
+            started.fulfill()
+            await gate.wait()
+            return "late"
+        }
+        transport.connect()
+        old.expireAccess()
+        await fulfillment(of: [started], timeout: 1)
+        let call = Task { try await transport.call("echo") }
+        let setup = Task { try await transport.subscribe("watch", decoder: { $0 }) { _ in } }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        transport.setToken("other-account")
+        gate.release()
+        do { _ = try await call.value; XCTFail("old write succeeded") } catch let error as LuxoError {
+            XCTAssertEqual(error.name, "CancelledError")
+        }
+        do { _ = try await setup.value; XCTFail("old setup succeeded") } catch let error as LuxoError {
+            XCTAssertEqual(error.name, "CancelledError")
+        }
+        XCTAssertTrue(fresh.sentMessages.isEmpty)
+        XCTAssertTrue(old.sentMessages.isEmpty)
+    }
+
     func testCancelledWaiterDoesNotCancelRefreshAndManualTokenWins() async throws {
         let old = MockWebSocketTask(), fresh = MockWebSocketTask()
         let session = MockWebSocketSession(sockets: [old, fresh])

@@ -8,6 +8,7 @@ import Foundation
 
 protocol LuxoWebSocketTask: AnyObject, Sendable {
     var closeCode: URLSessionWebSocketTask.CloseCode { get }
+    var closeReason: Data? { get }
     func resume()
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
     func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void)
@@ -25,15 +26,28 @@ extension URLSession: LuxoWebSocketSession {
 }
 
 /// WebSocket transport for streaming (subscriptions) and bidirectional communication.
-/// Connections reconnect with backoff; interrupted subscriptions must be created again.
+/// Interrupted subscriptions terminate by default. Use subscribeResumable for cursor-based recovery.
 public final class WebSocketTransport: Transport, @unchecked Sendable {
     // A callback retains only this identity, never the socket that retains its receiver.
     private final class ConnectionIdentity: Sendable {}
 
+    // Only the unsent request path can throw this private deferral. A socket
+    // failure after send cannot enter the retry loop, even for writes.
+    private struct Handoff: Error {
+        let ready = WebSocketWait()
+    }
+
+    private struct Admission {
+        let generation: UInt64
+        var deadline: DispatchTime?
+    }
+
+    private typealias Delivery = @Sendable (TransportPayload, WebSocketTransport) -> Void
+
     private struct Subscription {
         let responseSchema: LuxoJSONReadSchema?
         let mode: TransportMode
-        let handler: @Sendable (TransportPayload) -> Void
+        let handler: Delivery
         let observer: StreamObserver?
         var acknowledged = false
     }
@@ -52,7 +66,16 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     private struct RetiredConnection {
         let calls: [Pending<TransportPayload>]
         let subscriptions: [Pending<UInt64>]
-        let observers: [StreamObserver]
+        let streams: [UInt64: Subscription]
+
+        var observers: [StreamObserver] {
+            streams.values.compactMap { subscription in
+                guard subscription.acknowledged, let observer = subscription.observer, observer.onError != nil else {
+                    return nil
+                }
+                return observer
+            }
+        }
     }
 
     // Both fields are accessed only under the owning transport's state lock.
@@ -82,6 +105,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     private let timeout: TimeInterval
     private var task: LuxoWebSocketTask?
     private var connectionIdentity = ConnectionIdentity()
+    private var drain: Handoff?
     private var subscriptions: [UInt64: Subscription] = [:]
     private var pending: [UInt64: Pending<TransportPayload>] = [:]
     private var pendingSubscriptions: [UInt64: Pending<UInt64>] = [:]
@@ -90,7 +114,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     private var token: String?
     private var authenticationError: LuxoError?
     private var tokenExpiredHandler: (@Sendable () async -> String?)?
-    private var renewal: WebSocketRenewal?
+    private var renewal: WebSocketWait?
     private var renewalTask: Task<Void, Never>?
     private var renewalTimer: DispatchWorkItem?
 
@@ -102,8 +126,11 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     private var shouldReconnect = true
     private var reconnectAttempt = 0
     private var reconnectWork: DispatchWorkItem?
-    private let maxBackoff: TimeInterval
-    private let baseBackoff: TimeInterval
+    private let backoff: WebSocketBackoff
+    // Explicit connect/close and account changes retire work waiting for
+    // sendOrder. Automatic rotation of a token keeps this generation.
+    private var generation: UInt64 = 0
+    private var recovery: WebSocketRecoverySession.Account?
 
     public convenience init(url: String, token: String? = nil, timeout: TimeInterval = 30) throws {
         try self.init(url: url, token: token, timeout: timeout, session: URLSession(configuration: .default))
@@ -115,23 +142,69 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         maxBackoff: TimeInterval = 30, initialSequence: UInt64 = 0
     ) throws {
         self.url = try validatedURL(url, schemes: ["ws", "wss"])
-        guard timeout > 0 else {
+        guard timeout > 0, timeout.isFinite else {
             throw LuxoError(code: 0, message: "timeout must be greater than zero", name: "ConfigError")
         }
-        guard baseBackoff > 0, maxBackoff >= baseBackoff else {
+        guard baseBackoff > 0, maxBackoff.isFinite, maxBackoff >= baseBackoff else {
             throw LuxoError(code: 0, message: "invalid reconnect backoff", name: "ConfigError")
         }
         self.token = token
         self.timeout = timeout
         self.session = session
-        self.baseBackoff = baseBackoff
-        self.maxBackoff = maxBackoff
+        self.backoff = WebSocketBackoff(base: baseBackoff, maximum: maxBackoff)
         sequence = initialSequence
+    }
+
+    deinit {
+        reconnectWork?.cancel()
+        renewalTimer?.cancel()
+        renewalTask?.cancel()
+        task?.cancel(with: .goingAway, reason: nil)
+    }
+
+    func recoverySessionForSubscription() async throws -> WebSocketRecoverySession {
+        let original = lock.withLock { generation }
+        let (session, refresh) = try sendOrder.withLock {
+            try lock.withLock {
+                guard original == generation else { throw Self.cancelledHandoff }
+                guard shouldReconnect else {
+                    throw LuxoError(code: 0, message: "WebSocket closed by client", name: "ConnectionError")
+                }
+                if let authenticationError, renewal == nil { throw authenticationError }
+                let account = recovery ?? WebSocketRecoverySession.Account()
+                recovery = account
+                let session = account.session ?? WebSocketRecoverySession(account: account, backoff: backoff)
+                account.session = session
+                return (session, renewal)
+            }
+        }
+        try await refresh?.wait()
+        return session
+    }
+
+    // Call with sendOrder held, but never cancel a Task under the state lock.
+    private func invalidateRecovery(_ error: LuxoError? = nil) {
+        let previous = lock.withLock {
+            let previous = (recovery?.session, drain)
+            recovery?.session = nil
+            if error == nil {
+                recovery = nil
+                generation &+= 1
+            }
+            drain = nil
+            return previous
+        }
+        previous.0?.invalidate(error)
+        previous.1?.ready.finish(.failure(error ?? Self.cancelledHandoff))
+    }
+
+    private static var cancelledHandoff: LuxoError {
+        LuxoError(code: 0, message: "WebSocket changed while waiting", name: "CancelledError")
     }
 
     public func setToken(_ token: String) {
         sendOrder.withLock {
-            let (renewal, refresh, retired) = lock.withLock {
+            let (renewal, refresh, retired, changed) = lock.withLock {
                 let changed = self.token != token
                 self.token = token
                 authenticationError = nil
@@ -144,8 +217,9 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
                     reconnectWork = nil
                     retired = (socket, removePendingLocked())
                 }
-                return (renewal, refresh, retired)
+                return (renewal, refresh, retired, changed)
             }
+            if changed { invalidateRecovery() }
             refresh?.cancel()
             if let (socket, waiting) = retired {
                 socket.cancel(with: .goingAway, reason: nil)
@@ -156,7 +230,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
             } else if renewal != nil {
                 openConnection()
             }
-            renewal?.finish(.success(()))
+            renewal?.finish(changed ? .failure(Self.cancelledHandoff) : .success(()))
         }
     }
     public func setMode(_ mode: TransportMode) { lock.withLock { self.mode = mode } }
@@ -167,6 +241,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
 
     public func connect() {
         sendOrder.withLock {
+            invalidateRecovery()
             let previous = lock.withLock {
                 shouldReconnect = true
                 reconnectAttempt = 0
@@ -195,27 +270,52 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     }
 
     private func callRequest(_ api: String, params: RequestParameters) async throws -> TransportPayload {
-        let waiting = lock.withLock { renewal }
-        if let waiting { try await waiting.wait() }
+        try await performRequest(cancel: cancelCallAttempt) { attempt, admission, continuation in
+            startCall(api, params: params, attempt: attempt, admission: admission, continuation: continuation)
+        }
+    }
+
+    private func performRequest<Value: Sendable>(
+        cancel: @Sendable (RequestAttempt) -> Void,
+        start: (RequestAttempt, Admission, CheckedContinuation<Value, Error>) -> Void
+    ) async throws -> Value {
+        // Even an immediately available socket can be replaced by another
+        // account while this request waits for an encoder to release sendOrder.
+        let state = lock.withLock { (renewal, drain, generation) }
+        var admission = Admission(generation: state.2)
+        if let waiting = state.0 {
+            try await waiting.wait()
+        } else if let blocked = state.1 {
+            admission.deadline = .now() + timeout
+            try await blocked.ready.wait(until: admission.deadline)
+        }
         let attempt = RequestAttempt()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                startCall(api, params: params, attempt: attempt, continuation: continuation)
+        while true {
+            let permit = admission
+            do {
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { start(attempt, permit, $0) }
+                } onCancel: {
+                    cancel(attempt)
+                }
+            } catch let blocked as Handoff {
+                // The peer can start draining during parameter encoding.
+                if admission.deadline == nil { admission.deadline = .now() + timeout }
+                try await blocked.ready.wait(until: admission.deadline)
             }
-        } onCancel: {
-            self.cancelCallAttempt(attempt)
         }
     }
 
     private func startCall(
-        _ api: String, params: RequestParameters, attempt: RequestAttempt,
+        _ api: String, params: RequestParameters, attempt: RequestAttempt, admission: Admission,
         continuation: CheckedContinuation<TransportPayload, Error>
     ) {
         do {
             try sendOrder.withLock {
-                let request = try prepareRequest(api, params: params, subscription: false, attempt: attempt)
+                let request = try prepareRequest(
+                    api, params: params, subscription: false, attempt: attempt, admission: admission)
                 let timer = try lock.withLock {
-                    try validateRequestLocked(request.context, attempt: attempt)
+                    try validateRequestLocked(request.context, attempt: attempt, admission: admission)
                     attempt.id = request.context.id
                     let timer = callTimeout(request.context.id, api: api)
                     pending[request.context.id] = Pending(
@@ -223,7 +323,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
                     )
                     return timer
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+                DispatchQueue.global().asyncAfter(deadline: admission.deadline ?? .now() + timeout, execute: timer)
                 let id = request.context.id
                 request.context.socket.send(request.message) { [weak self] error in
                     if let error { self?.failPending(id, error: Self.networkError(error)) }
@@ -269,17 +369,10 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         params: RequestParameters, observer: StreamObserver?,
         handler: @escaping @Sendable (Value) -> Void
     ) async throws -> (@Sendable () -> Void) {
-        let waiting = lock.withLock { renewal }
-        if let waiting { try await waiting.wait() }
-        let attempt = RequestAttempt()
-        let id = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                startSubscription(
-                    api, decoder: decoder, params: params, observer: observer, handler: handler, attempt: attempt,
-                    continuation: continuation)
-            }
-        } onCancel: {
-            self.cancelAttempt(attempt)
+        let id: UInt64 = try await performRequest(cancel: cancelAttempt) { attempt, admission, continuation in
+            startSubscription(
+                api, decoder: decoder, params: params, observer: observer, handler: handler, attempt: attempt,
+                admission: admission, continuation: continuation)
         }
         if Task.isCancelled {
             unsubscribe(id)
@@ -292,13 +385,19 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         _ api: String, decoder: @escaping @Sendable (TransportPayload) throws -> Value,
         params: RequestParameters, observer: StreamObserver?,
         handler: @escaping @Sendable (Value) -> Void,
-        attempt: RequestAttempt, continuation: CheckedContinuation<UInt64, Error>
+        attempt: RequestAttempt, admission: Admission, continuation: CheckedContinuation<UInt64, Error>
     ) {
         do {
             try sendOrder.withLock {
-                let request = try prepareRequest(api, params: params, subscription: true, attempt: attempt)
+                let request = try prepareRequest(
+                    api, params: params, subscription: true, attempt: attempt, admission: admission)
                 let timer = try lock.withLock {
-                    try validateRequestLocked(request.context, attempt: attempt)
+                    try validateRequestLocked(request.context, attempt: attempt, admission: admission)
+                    // The factory can suspend or hop to an independent task.
+                    // Check both its account and its attempt at the final send.
+                    if let accepts = observer?.acceptsSession, !accepts(recovery?.session) {
+                        throw CancellationError()
+                    }
                     let id = request.context.id
                     attempt.id = id
                     let timer = subscriptionTimeout(id, api: api)
@@ -309,7 +408,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
                     pendingSubscriptions[id] = Pending(continuation: continuation, timeoutTask: timer)
                     return timer
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+                DispatchQueue.global().asyncAfter(deadline: admission.deadline ?? .now() + timeout, execute: timer)
                 let id = request.context.id
                 request.context.socket.send(request.message) { [weak self] error in
                     if let error {
@@ -326,15 +425,18 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     private func subscriptionHandler<Value: Sendable>(
         _ id: UInt64, decoder: @escaping @Sendable (TransportPayload) throws -> Value,
         handler: @escaping @Sendable (Value) -> Void
-    ) -> @Sendable (TransportPayload) -> Void {
-        { [weak self] payload in
+    ) -> Delivery {
+        { payload, transport in
             let value: Value
             do {
                 value = try decoder(payload)
             } catch {
-                self?.failDecoding(id, cause: error)
+                transport.failDecoding(id, cause: error)
                 return
             }
+            // A user-supplied decoder can synchronously cancel or switch accounts.
+            // IDs never repeat on this transport. Do not deliver a retired value.
+            guard transport.lock.withLock({ transport.subscriptions.index(forKey: id) != nil }) else { return }
             // Application callbacks are outside the decoding error boundary.
             handler(value)
         }
@@ -354,9 +456,14 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         DispatchQueue.global().async { notify(error) }
     }
 
-    private func requestContextLocked(_ api: String, attempt: RequestAttempt) throws -> RequestContext {
+    private func requestContextLocked(_ api: String, attempt: RequestAttempt, admission: Admission) throws
+        -> RequestContext
+    {
         if attempt.cancelled || Task.isCancelled { throw CancellationError() }
         if !shouldReconnect { throw LuxoError(code: 0, message: "WebSocket closed by client", name: "ConnectionError") }
+        guard generation == admission.generation else { throw Self.cancelledHandoff }
+        if let deadline = admission.deadline, DispatchTime.now() >= deadline { throw WebSocketWait.drainTimeout }
+        if let drain { throw drain }
         if let authenticationError { throw authenticationError }
         guard let socket = task else {
             throw LuxoError(code: 0, message: "WebSocket not connected", name: "ConnectionError")
@@ -369,18 +476,21 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
             id: sequence, socket: socket, identity: connectionIdentity, mode: mode, schema: schema[api])
     }
 
-    private func validateRequestLocked(_ context: RequestContext, attempt: RequestAttempt) throws {
+    private func validateRequestLocked(_ context: RequestContext, attempt: RequestAttempt, admission: Admission) throws
+    {
         if attempt.cancelled || Task.isCancelled { throw CancellationError() }
+        if let deadline = admission.deadline, DispatchTime.now() >= deadline { throw WebSocketWait.drainTimeout }
         guard shouldReconnect, task === context.socket, connectionIdentity === context.identity else {
             throw LuxoError(code: 0, message: "WebSocket connection changed while encoding", name: "ConnectionError")
         }
         if let authenticationError { throw authenticationError }
+        if let drain { throw drain }
     }
 
-    private func prepareRequest(_ api: String, params: RequestParameters, subscription: Bool, attempt: RequestAttempt)
-        throws -> Request
-    {
-        let context = try lock.withLock { try requestContextLocked(api, attempt: attempt) }
+    private func prepareRequest(
+        _ api: String, params: RequestParameters, subscription: Bool, attempt: RequestAttempt, admission: Admission
+    ) throws -> Request {
+        let context = try lock.withLock { try requestContextLocked(api, attempt: attempt, admission: admission) }
         // Generated encoders can cancel or reconfigure the transport; never call them under its state lock.
         let message: URLSessionWebSocketTask.Message
         if context.mode == .binary {
@@ -437,6 +547,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
 
     public func close() {
         sendOrder.withLock {
+            invalidateRecovery()
             let previous = lock.withLock { removeRenewalLocked() }
             previous.1?.cancel()
             previous.0?.finish(
@@ -447,7 +558,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
                 reconnectWork = nil
                 let socket = task
                 task = nil
-                let waiting = removePendingLocked(notify: false)
+                let waiting = removePendingLocked()
                 return (socket, waiting)
             }
             state.0?.cancel(with: .normalClosure, reason: nil)
@@ -460,20 +571,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     private func openConnection() {
         let request = lock.withLock { () -> URLRequest? in
             guard shouldReconnect, task == nil, authenticationError == nil else { return nil }
-            var endpoint = url
-            if token != nil, url.query != nil {
-                guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-                if let query = components.percentEncodedQuery, Self.queryMayContainToken(query),
-                    let items = components.percentEncodedQueryItems
-                {
-                    let kept = items.filter { $0.name.removingPercentEncoding != "token" }
-                    if kept.count != items.count {
-                        components.percentEncodedQueryItems = kept.isEmpty ? nil : kept
-                        guard let cleaned = components.url else { return nil }
-                        endpoint = cleaned
-                    }
-                }
-            }
+            guard let endpoint = LuxoWebSocketProtocol.upgradeURL(url, bearer: token != nil) else { return nil }
             var request = URLRequest(url: endpoint)
             if let token, !token.isEmpty {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -482,31 +580,49 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         }
         guard let request else { return }
         let socket = session.makeWebSocketTask(with: request)
-        let identity = ConnectionIdentity()
-        let installed = lock.withLock { () -> Bool in
-            guard shouldReconnect, task == nil, authenticationError == nil else { return false }
+        let installed = lock.withLock { () -> (ConnectionIdentity, Handoff?)? in
+            guard shouldReconnect, task == nil, authenticationError == nil else { return nil }
             task = socket
-            connectionIdentity = identity
-            return true
+            let previous = drain
+            drain = nil
+            connectionIdentity = ConnectionIdentity()
+            return (connectionIdentity, previous)
         }
-        guard installed else { socket.cancel(with: .goingAway, reason: nil); return }
+        guard let (identity, previous) = installed else { socket.cancel(with: .goingAway, reason: nil); return }
         socket.resume()
         receiveLoop(socket, identity: identity)
+        previous?.ready.finish(.success(()))
     }
 
-    private static func queryMayContainToken(_ query: String) -> Bool {
-        var remaining = query.utf8[...]
-        while !remaining.isEmpty {
-            let separator = remaining.firstIndex(of: UInt8(ascii: "&")) ?? remaining.endIndex
-            let name = remaining[..<separator].prefix { $0 != UInt8(ascii: "=") }
-            // Foundation still decodes percent-encoded names before the final comparison.
-            if name.elementsEqual("token".utf8) || name.contains(UInt8(ascii: "%")) {
-                return true
-            }
-            guard separator != remaining.endIndex else { break }
-            remaining = remaining[remaining.index(after: separator)...]
+    // Serialize the control ACK with requests. Everything already sent can
+    // finish, and no later request can overtake this ACK on the retiring task.
+    private func beginDrain(_ socket: LuxoWebSocketTask, identity: ConnectionIdentity) {
+        let accepted = lock.withLock {
+            guard task === socket, connectionIdentity === identity, drain == nil else { return false }
+            drain = Handoff()
+            return true
         }
-        return false
+        guard accepted else { return }
+        // The gateway or a proxy can disappear after GOAWAY without closing
+        // TCP. Bound the socket's lifetime even when no new work is queued.
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.expireDrain(identity)
+        }
+        sendOrder.withLock {
+            guard lock.withLock({ task === socket && connectionIdentity === identity }) else { return }
+            // The peer bounds its wait for this ACK. A failed ACK alone does
+            // not invalidate replies still arriving on the old connection.
+            socket.send(.data(Data([LuxoWebSocketProtocol.drainAck]))) { _ in }
+        }
+    }
+
+    private func expireDrain(_ identity: ConnectionIdentity) {
+        sendOrder.withLock {
+            let socket = lock.withLock { connectionIdentity === identity && drain != nil ? task : nil }
+            guard let socket else { return }
+            let error = WebSocketWait.drainTimeout
+            retireConnection(socket, error: error, subscriptionError: error)
+        }
     }
 
     private func receiveLoop(_ socket: LuxoWebSocketTask, identity: ConnectionIdentity) {
@@ -520,7 +636,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
             guard let socket = current else { return }
             switch result {
             case .success(let message):
-                self.handleMessage(message, socket: socket)
+                self.handleMessage(message, socket: socket, identity: identity)
                 if self.lock.withLock({ self.task === socket }) { self.receiveLoop(socket, identity: identity) }
             case .failure(let error):
                 self.connectionLost(socket, error: error)
@@ -528,9 +644,11 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         }
     }
 
-    private func handleMessage(_ message: URLSessionWebSocketTask.Message, socket: LuxoWebSocketTask) {
+    private func handleMessage(
+        _ message: URLSessionWebSocketTask.Message, socket: LuxoWebSocketTask, identity: ConnectionIdentity
+    ) {
         switch message {
-        case .data(let data): handleBinaryMessage(data, socket: socket)
+        case .data(let data): handleBinaryMessage(data, socket: socket, identity: identity)
         case .string(let text): handleJSONData(Data(text.utf8), socket: socket)
         @unknown default: break
         }
@@ -569,7 +687,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
                     id, error: LuxoError(code: 0, message: "missing JSON response data", name: "ParseError"))
                 return
             }
-            handler(TransportPayload(data: data, mode: .json))
+            handler(TransportPayload(data: data, mode: .json), self)
         } else {
             handleJSONCall(envelope, socket: socket)
         }
@@ -620,8 +738,14 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         }
     }
 
-    private func handleBinaryMessage(_ data: Data, socket: LuxoWebSocketTask) {
+    private func handleBinaryMessage(_ data: Data, socket: LuxoWebSocketTask, identity: ConnectionIdentity) {
         guard let frame = LuxoWebSocketProtocol.decodeBinaryFrame(data) else {
+            // Control packets have no sequence ID. Keep normal data on the
+            // existing path and only recognize the exact one-byte message.
+            if data.count == 1, data.first == LuxoWebSocketProtocol.goAway {
+                beginDrain(socket, identity: identity)
+                return
+            }
             let failure = LuxoError(code: 0, message: "invalid WebSocket Binary message", name: "ParseError")
             retireConnection(socket, error: failure, subscriptionError: failure)
             return
@@ -648,7 +772,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
                 return
             }
             streamHandler(frame.id, mode: .binary, socket: socket)?(
-                TransportPayload(data: frame.payload, mode: .binary))
+                TransportPayload(data: frame.payload, mode: .binary), self)
         case LuxoBinaryProtocol.streamComplete:
             let error =
                 frame.payload.isEmpty
@@ -673,9 +797,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         if active { failSubscriptionPayload(id, error: LuxoBinaryProtocol.missingResponse()) }
     }
 
-    private func streamHandler(_ id: UInt64, mode: TransportMode, socket: LuxoWebSocketTask) -> (
-        @Sendable (TransportPayload) -> Void
-    )? {
+    private func streamHandler(_ id: UInt64, mode: TransportMode, socket: LuxoWebSocketTask) -> Delivery? {
         lock.withLock {
             guard task === socket, let subscription = subscriptions[id], subscription.mode == mode,
                 subscription.acknowledged
@@ -752,26 +874,22 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         }
     }
 
-    private func removePendingLocked(notify: Bool = true) -> RetiredConnection {
-        let observers: [StreamObserver] =
-            notify
-            ? subscriptions.values.compactMap { subscription in
-                guard subscription.acknowledged, let observer = subscription.observer, observer.onError != nil else {
-                    return nil
-                }
-                return observer
-            } : []
+    private func removePendingLocked() -> RetiredConnection {
+        // Dropping a handler can synchronously cancel another stream. Transfer
+        // ownership of all handlers so none can deinitialize under the state lock.
         let state = RetiredConnection(
-            calls: Array(pending.values), subscriptions: Array(pendingSubscriptions.values), observers: observers)
-        subscriptions.removeAll()
+            calls: Array(pending.values), subscriptions: Array(pendingSubscriptions.values), streams: subscriptions)
+        subscriptions = [:]
         pending.removeAll()
         pendingSubscriptions.removeAll()
         return state
     }
 
     private func finishPending(_ state: RetiredConnection, error: Error, subscriptionError: Error? = nil) {
-        state.calls.forEach { $0.fail(error) }
-        state.subscriptions.forEach { $0.fail(subscriptionError ?? error) }
+        withExtendedLifetime(state.streams) {
+            state.calls.forEach { $0.fail(error) }
+            state.subscriptions.forEach { $0.fail(subscriptionError ?? error) }
+        }
     }
 
     private func notifyDisconnected(_ observers: [StreamObserver], error: LuxoError) {
@@ -788,16 +906,29 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     }
 
     private func connectionLost(_ socket: LuxoWebSocketTask, error: Error) {
-        if socket.closeCode.rawValue == 4001 {
+        let code = socket.closeCode.rawValue
+        if code == 4001 {
             let expired = LuxoError(code: 401, message: "access token expired", name: "Unauthorized")
             retireConnection(socket, error: expired, subscriptionError: expired, expired: true)
             return
         }
         let message = "WebSocket connection lost: \(error.localizedDescription)"
+        let restart = code == 1012 || (code == 1005 && Self.hasRestartPayload(socket.closeReason))
+        let interruption =
+            restart
+            ? LuxoError(code: 503, message: "service restarting", name: "ServiceRestart")
+            : LuxoError(code: 0, message: message, name: "NetworkError")
+        // A close frame cannot establish whether a pending write took effect.
         retireConnection(
-            socket,
-            error: LuxoError(code: 0, message: message, name: "ConnectionError"),
-            subscriptionError: LuxoError(code: 0, message: message, name: "NetworkError"))
+            socket, error: LuxoError(code: 0, message: message, name: "ConnectionError"),
+            subscriptionError: interruption)
+    }
+
+    // Some URLSession versions surface 1012 as no-status (1005) with both
+    // status bytes still in closeReason. Only accept a complete, valid frame.
+    private static func hasRestartPayload(_ bytes: Data?) -> Bool {
+        guard let bytes, bytes.count <= 125, bytes.starts(with: [0x03, 0xf4]) else { return false }
+        return String(data: bytes.dropFirst(2), encoding: .utf8) != nil
     }
 
     private func retireConnection(
@@ -813,6 +944,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
             guard let waiting else { return }
             socket.cancel(with: .goingAway, reason: nil)
             finishPending(waiting, error: error, subscriptionError: subscriptionError)
+            if subscriptionError.name != "ServiceRestart" { invalidateRecovery(subscriptionError) }
             if expired { beginRenewal() } else { scheduleReconnect() }
             notifyDisconnected(waiting.observers, error: subscriptionError)
         }
@@ -822,7 +954,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
     private func beginRenewal() {
         lock.withLock {
             guard shouldReconnect, renewal == nil, let callback = tokenExpiredHandler else { return }
-            let waiting = WebSocketRenewal()
+            let waiting = WebSocketWait()
             renewal = waiting
             reconnectWork?.cancel()
             let timer = DispatchWorkItem { [weak self] in self?.finishRenewal(waiting, token: nil) }
@@ -836,11 +968,11 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         }
     }
 
-    private func isCurrentRenewal(_ waiting: WebSocketRenewal) -> Bool {
+    private func isCurrentRenewal(_ waiting: WebSocketWait) -> Bool {
         lock.withLock { renewal === waiting }
     }
 
-    private func removeRenewalLocked() -> (WebSocketRenewal?, Task<Void, Never>?) {
+    private func removeRenewalLocked() -> (WebSocketWait?, Task<Void, Never>?) {
         let previous = (renewal, renewalTask)
         renewal = nil
         renewalTask = nil
@@ -849,7 +981,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         return previous
     }
 
-    private func finishRenewal(_ waiting: WebSocketRenewal, token: String?) {
+    private func finishRenewal(_ waiting: WebSocketWait, token: String?) {
         sendOrder.withLock {
             let state = lock.withLock { () -> (Task<Void, Never>?, LuxoError?)? in
                 guard renewal === waiting else { return nil }
@@ -877,11 +1009,17 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         let state = lock.withLock { () -> (TimeInterval, DispatchWorkItem)? in
             guard shouldReconnect, task == nil, authenticationError == nil else { return nil }
             reconnectWork?.cancel()
-            let delay = min(baseBackoff * pow(2, Double(min(reconnectAttempt, 64))), maxBackoff)
+            let delay = backoff.delay(reconnectAttempt)
+            let waiting = recovery?.session?.beginReconnect()
+            let identity = connectionIdentity
             reconnectAttempt = min(reconnectAttempt + 1, 64)
             let work = DispatchWorkItem { [weak self] in
+                defer { waiting?.finish(.success(())) }
                 guard let self else { return }
-                self.sendOrder.withLock { self.openConnection() }
+                self.sendOrder.withLock {
+                    guard self.lock.withLock({ self.connectionIdentity === identity }) else { return }
+                    self.openConnection()
+                }
             }
             reconnectWork = work
             return (delay, work)

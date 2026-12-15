@@ -60,6 +60,28 @@ class HarnessBuildTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.run_harness(failure="build")
 
+    def test_diagnostics_keep_early_xctest_failures_and_the_log_tail(self):
+        failure = "Tests/Drain.swift:32: error: -[ClientTests testDrain] : expected response"
+        case = "Test Case '-[ClientTests testDrain]' failed (0.003 seconds)."
+        passing = "Test Case '-[ClientTests testAnother]' passed (0.003 seconds)."
+        noise = "noise\n" * 2000
+        tail = "Executed 702 tests, with 1 failure"
+        text = "\n".join([passing, failure, case, noise, tail])
+        report = HARNESS.failure_excerpt(text)
+        self.assertIn(failure, report)
+        self.assertIn(case, report)
+        self.assertNotIn(passing, report)
+        self.assertTrue(report.endswith(tail))
+        self.assertEqual(HARNESS.failure_excerpt(failure), failure)
+        self.assertEqual(HARNESS.failure_excerpt(noise), noise[-8000:])
+
+    def test_diagnostics_bound_failure_count_and_line_size(self):
+        failures = [f"A.swift:{i}: error: " + "x" * 2000 for i in range(100)]
+        report = HARNESS.failure_excerpt("\n".join(failures) + "\n" + "y" * 9000)
+        self.assertIn("A.swift:0:", report)
+        self.assertNotIn("A.swift:20:", report)
+        self.assertLessEqual(len(report), 8000 + 20 * 601)
+
     def test_test_failure_still_propagates(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.run_harness(failure="test")

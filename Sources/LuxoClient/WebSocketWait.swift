@@ -1,7 +1,7 @@
 import Foundation
 
-// Allocated only during token renewal; cancellation retires one waiter, not the shared refresh.
-final class WebSocketRenewal: @unchecked Sendable {
+// Cancellation retires one waiter without interrupting shared renewal or reconnect work.
+final class WebSocketWait: @unchecked Sendable {
     private final class Waiter: @unchecked Sendable {
         var cancelled = false
     }
@@ -9,8 +9,20 @@ final class WebSocketRenewal: @unchecked Sendable {
     private var result: Result<Void, Error>?
     private var waiters: [ObjectIdentifier: CheckedContinuation<Void, Error>] = [:]
 
-    func wait() async throws {
+    static var drainTimeout: LuxoError {
+        LuxoError(code: 0, message: "WebSocket drain wait timed out", name: "TimeoutError")
+    }
+
+    func wait(until deadline: DispatchTime? = nil) async throws {
         let waiter = Waiter()
+        let timer = deadline.map { _ in
+            DispatchWorkItem { [weak self, weak waiter] in
+                guard let self, let waiter else { return }
+                let pending = self.lock.withLock { self.waiters.removeValue(forKey: ObjectIdentifier(waiter)) }
+                pending?.resume(throwing: Self.drainTimeout)
+            }
+        }
+        defer { timer?.cancel() }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let ready = lock.withLock { () -> Result<Void, Error>? in
@@ -19,7 +31,11 @@ final class WebSocketRenewal: @unchecked Sendable {
                     waiters[ObjectIdentifier(waiter)] = continuation
                     return nil
                 }
-                if let ready { continuation.resume(with: ready) }
+                if let ready {
+                    continuation.resume(with: ready)
+                } else if let deadline, let timer {
+                    DispatchQueue.global().asyncAfter(deadline: deadline, execute: timer)
+                }
             }
         } onCancel: {
             let continuation = self.lock.withLock {

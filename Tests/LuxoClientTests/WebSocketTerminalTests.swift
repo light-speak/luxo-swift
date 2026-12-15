@@ -28,7 +28,7 @@ final class WebSocketTerminalTests: XCTestCase {
         }
         let request = try XCTUnwrap(session.lastRequest)
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer new")
-        XCTAssertEqual(request.url?.query, "keep=x&keep=y")
+        XCTAssertEqual(request.url?.query, "keep=x&keep=y&luxo_drain=1")
 
         old.expireAccess()
         fresh.onSend = { [weak fresh] _ in
@@ -44,7 +44,33 @@ final class WebSocketTerminalTests: XCTestCase {
         XCTAssertEqual(fresh.cancelCode, .goingAway)
         XCTAssertTrue(anonymous.isResumed)
         XCTAssertNil(session.lastRequest?.value(forHTTPHeaderField: "Authorization"))
-        XCTAssertEqual(session.lastRequest?.url?.query, "keep=x&keep=y")
+        XCTAssertEqual(session.lastRequest?.url?.query, "keep=x&keep=y&luxo_drain=1")
+    }
+
+    func testDecoderCannotDeliverToAReplacedSession() async throws {
+        for mode in [TransportMode.json, .binary] {
+            let old = MockWebSocketTask(), next = MockWebSocketTask()
+            let transport = try WebSocketTransport(
+                url: "ws://localhost/test", session: MockWebSocketSession(sockets: [old, next]))
+            defer { transport.close() }
+            try transport.setSchema(["watch": APISchema(id: 7)])
+            transport.setMode(mode)
+            transport.connect()
+            old.onSend = { [weak old] _ in
+                old?.deliver(.success(mode == .json ? .string(#"{"$sub":1,"ok":true}"#) : .data(Data([0x13, 1]))))
+            }
+            let stop = try await transport.subscribe(
+                "watch",
+                decoder: { value in
+                    transport.setToken("new-account")
+                    return value
+                }
+            ) { _ in XCTFail("old payload crossed accounts") }
+            old.deliver(.success(mode == .json ? .string(#"{"$stream":1,"data":7}"#) : .data(Data([0x12, 1, 7]))))
+            stop()
+            XCTAssertTrue(next.isResumed)
+            XCTAssertTrue(next.sentMessages.isEmpty)
+        }
     }
 
     func testCredentialRotationRetiresUpgradeBeforeItReceivesAnything() throws {
@@ -82,7 +108,9 @@ final class WebSocketTerminalTests: XCTestCase {
             let components = try XCTUnwrap(URLComponents(url: endpoint, resolvingAgainstBaseURL: false))
             XCTAssertTrue(socket.isResumed)
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer new")
-            XCTAssertEqual(components.percentEncodedQuery, sample.expected, sample.query)
+            let query = sample.expected ?? ""
+            XCTAssertEqual(
+                components.percentEncodedQuery, (query.isEmpty ? "" : query + "&") + "luxo_drain=1", sample.query)
         }
     }
 
@@ -107,6 +135,93 @@ final class WebSocketTerminalTests: XCTestCase {
             XCTAssertTrue(peer.errors.isEmpty)
             cancel()
             cancelPeer()
+        }
+    }
+
+    func testRawRestartClosePayloadMustContainAnExactStatusAndValidReason() async throws {
+        let marker = Data([0x03, 0xf4])
+        let reason = Data("restarting".utf8)
+        let cases: [(Int, Data?, Bool)] = [
+            (1005, marker, true), (1005, marker + reason, true), (1005, nil, false),
+            (1005, Data([0x03]), false), (1005, reason, false), (1005, Data([0x03, 0xf5]) + reason, false),
+            (1005, marker + Data([0xff]), false), (1005, marker + Data(repeating: 1, count: 124), false),
+            (1001, marker + reason, false),
+        ]
+        for (code, bytes, restarts) in cases {
+            let (transport, socket) = try fixture(.json)
+            defer { transport.close() }
+            let ended = expectation(description: "connection ended")
+            let observer = StreamObserver(onError: { error in
+                XCTAssertEqual(error.name, restarts ? "ServiceRestart" : "NetworkError")
+                ended.fulfill()
+            })
+            _ = try await transport.subscribe("watch", decoder: { $0 }, observer: observer) { _ in XCTFail() }
+            socket.disconnect(code: code, reason: bytes)
+            await fulfillment(of: [ended], timeout: 1)
+        }
+    }
+
+    func testLiveGoServiceRestartClose() async throws {
+        guard let endpoint = ProcessInfo.processInfo.environment["LUXO_WS_RENEWAL_URL"] else {
+            throw XCTSkip("requires owned Go WebSocket fixture")
+        }
+        let wsURL = endpoint.replacingOccurrences(of: "http://", with: "ws://") + "/restart"
+        let transport = try WebSocketTransport(url: wsURL, timeout: 5)
+        defer { transport.close() }
+        transport.connect()
+        let ended = expectation(description: "service restart delivered through URLSession")
+        let observer = StreamObserver(onError: { error in
+            XCTAssertEqual(error.name, "ServiceRestart")
+            XCTAssertEqual(error.code, 503)
+            ended.fulfill()
+        })
+        _ = try await transport.subscribe("watch", decoder: { $0 }, observer: observer) { _ in XCTFail() }
+        await fulfillment(of: [ended], timeout: 5)
+    }
+
+    func testRestartAnnouncesInterruptedStreamsAndNeverReplaysPendingWrites() async throws {
+        for mode in [TransportMode.json, .binary] {
+            let old = MockWebSocketTask(), fresh = MockWebSocketTask()
+            let transport = try WebSocketTransport(
+                url: "ws://localhost/test", session: MockWebSocketSession(sockets: [old, fresh]), baseBackoff: 0.001)
+            defer { transport.close() }
+            try transport.setSchema(["watch": APISchema(id: 77)])
+            transport.setMode(mode)
+            transport.connect()
+            old.onSend = { [weak old] _ in
+                old?.deliver(.success(mode == .json ? .string(#"{"$sub":1,"ok":true}"#) : .data(Data([0x13, 1]))))
+            }
+            let interrupted = expectation(description: "established stream received 1012")
+            let observer = StreamObserver(
+                onComplete: { XCTFail("a restart is not normal completion") },
+                onError: { error in
+                    XCTAssertEqual(error.name, "ServiceRestart")
+                    XCTAssertEqual(error.code, 503)
+                    interrupted.fulfill()
+                })
+            let cancel = try await transport.subscribe("watch", decoder: { $0 }, observer: observer) { _ in
+                XCTFail("interrupted stream received data")
+            }
+            let sent = expectation(description: "setup and write in flight")
+            sent.expectedFulfillmentCount = 2
+            old.onSend = { _ in sent.fulfill() }
+            let setup = Task { try await transport.subscribe("watch", decoder: { $0 }, observer: observer) { _ in } }
+            let write = Task { try await transport.call("watch") }
+            await fulfillment(of: [sent], timeout: 1)
+            let connected = expectation(description: "shared connection restored")
+            fresh.onResume = { connected.fulfill() }
+            old.disconnect(code: 1012)
+            do { _ = try await write.value; XCTFail("unknown write status") } catch let error as LuxoError {
+                XCTAssertEqual(error.name, "ConnectionError")
+            }
+            do { _ = try await setup.value; XCTFail("setup ended before ACK") } catch let error as LuxoError {
+                XCTAssertEqual(error.name, "ServiceRestart")
+                XCTAssertEqual(error.code, 503)
+            }
+            await fulfillment(of: [interrupted, connected], timeout: 1)
+            cancel()
+            XCTAssertEqual(old.sentMessages.count, 3)
+            XCTAssertTrue(fresh.sentMessages.isEmpty)
         }
     }
 
