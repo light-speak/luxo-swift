@@ -202,39 +202,50 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
         LuxoError(code: 0, message: "WebSocket changed while waiting", name: "CancelledError")
     }
 
+    private struct CredentialChange {
+        let waiting: WebSocketWait?
+        let refresh: Task<Void, Never>?
+        let retired: (LuxoWebSocketTask, RetiredConnection)?
+    }
+
+    private func replaceTokenLocked(_ token: String) -> CredentialChange? {
+        // Reapplying the current token leaves an in-flight renewal alone.
+        if self.token == token {
+            if renewal == nil { authenticationError = nil }
+            return nil
+        }
+        self.token = token
+        authenticationError = nil
+        let (waiting, refresh) = removeRenewalLocked()
+        var retired: (LuxoWebSocketTask, RetiredConnection)?
+        if let socket = task {
+            task = nil
+            reconnectAttempt = 0
+            reconnectWork?.cancel()
+            reconnectWork = nil
+            retired = (socket, removePendingLocked())
+        }
+        return CredentialChange(waiting: waiting, refresh: refresh, retired: retired)
+    }
+
     public func setToken(_ token: String) {
         sendOrder.withLock {
-            // Reapplying an expired token must not abort its in-flight refresh.
-            if lock.withLock({ self.token == token && renewal != nil }) { return }
-            let (renewal, refresh, retired, changed) = lock.withLock {
-                let changed = self.token != token
-                self.token = token
-                authenticationError = nil
-                let (renewal, refresh) = removeRenewalLocked()
-                var retired: (LuxoWebSocketTask, RetiredConnection)?
-                if changed, let socket = task {
-                    task = nil
-                    reconnectAttempt = 0
-                    reconnectWork?.cancel()
-                    reconnectWork = nil
-                    retired = (socket, removePendingLocked())
-                }
-                return (renewal, refresh, retired, changed)
-            }
-            if changed { invalidateRecovery() }
-            refresh?.cancel()
-            if let (socket, waiting) = retired {
+            guard let change = lock.withLock({ replaceTokenLocked(token) }) else { return }
+            invalidateRecovery()
+            change.refresh?.cancel()
+            if let (socket, waiting) = change.retired {
                 socket.cancel(with: .goingAway, reason: nil)
                 let error = LuxoError(code: 0, message: "WebSocket credentials changed", name: "CancelledError")
                 finishPending(waiting, error: error)
                 openConnection()
                 notifyDisconnected(waiting.observers, error: error)
-            } else if renewal != nil {
+            } else if change.waiting != nil {
                 openConnection()
             }
-            renewal?.finish(changed ? .failure(Self.cancelledHandoff) : .success(()))
+            change.waiting?.finish(.failure(Self.cancelledHandoff))
         }
     }
+
     public func setMode(_ mode: TransportMode) { lock.withLock { self.mode = mode } }
     public func setSchema(_ schema: [String: APISchema]) throws {
         try validateRuntimeSchemaIDs(schema)
