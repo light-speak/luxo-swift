@@ -2089,6 +2089,7 @@ final class MockWebSocketTask: LuxoWebSocketTask, @unchecked Sendable {
     private var failure: Error?
     private var sendHandler: ((URLSessionWebSocketTask.Message) -> Void)?
     private var resumeHandler: (() -> Void)?
+    private var immediateReceives: [(MockWebSocketTask) -> Void] = []
     private var delayedSends = false
     private var completions: [@Sendable (Error?) -> Void] = []
     var holdSendCompletions: Bool {
@@ -2143,7 +2144,15 @@ final class MockWebSocketTask: LuxoWebSocketTask, @unchecked Sendable {
     func receive(
         completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void
     ) {
-        lock.withLock { receiver = completionHandler }
+        let queued = lock.withLock { () -> ((MockWebSocketTask) -> Void)? in
+            receiver = completionHandler
+            return immediateReceives.isEmpty ? nil : immediateReceives.removeFirst()
+        }
+        queued?(self)
+    }
+
+    func queueReceive(_ event: @escaping (MockWebSocketTask) -> Void) {
+        lock.withLock { immediateReceives.append(event) }
     }
 
     func deliver(_ result: Result<URLSessionWebSocketTask.Message, Error>) {

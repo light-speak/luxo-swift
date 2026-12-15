@@ -52,6 +52,40 @@ final class WebSocketDrainTests: XCTestCase {
         }
     }
 
+    func testUnsentWorkSurvivesTwoDrainsWithoutReplayingTheOriginalWrite() async throws {
+        for mode in [TransportMode.json, .binary] {
+            let old = MockWebSocketTask(), middle = MockWebSocketTask(), last = MockWebSocketTask()
+            let transport = try connected([old, middle, last], mode: mode)
+            defer { transport.close() }
+            let sent = expectation(description: "in-flight write")
+            old.onSend = { _ in sent.fulfill() }
+            let write = Task { try await transport.call("echo") }
+            await fulfillment(of: [sent], timeout: 1)
+            old.onSend = nil
+            startDrain(old)
+            // Complete the second drain before the first handoff releases its waiters.
+            middle.queueReceive { $0.deliver(.success(.data(Data([0x20])))) }
+            middle.queueReceive { $0.disconnect(code: 1012) }
+            answerRequests(last)
+            let read = Task { try await transport.call("echo") }
+            let watch = Task { try await transport.subscribe("echo", decoder: { $0 }) { _ in } }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            old.disconnect(code: 1012)
+            do { _ = try await write.value; XCTFail("write replayed") } catch let error as LuxoError {
+                XCTAssertEqual(error.name, "ConnectionError")
+            }
+            let value = try await read.value
+            let stop = try await watch.value
+            XCTAssertEqual(value.data, Data([mode == .json ? 55 : 7]))
+            XCTAssertEqual(old.sentMessages.count, 2)
+            XCTAssertEqual(old.dataMessage(at: 1), Data([0x21]))
+            XCTAssertEqual(middle.sentMessages.count, 1)
+            XCTAssertEqual(middle.dataMessage(at: 0), Data([0x21]))
+            XCTAssertEqual(last.sentMessages.count, 2)
+            stop()
+        }
+    }
+
     func testCloseOrAccountChangeDoesNotTransferQueuedRequests() async throws {
         for changingAccount in [true, false] {
             let old = MockWebSocketTask(), next = MockWebSocketTask()
