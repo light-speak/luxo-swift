@@ -1,6 +1,58 @@
 import Foundation
 
 enum WebSocketSubscriptionBenchmark {
+    // Ordinary and resumable subscriptions share a transport, ACK path, decoder
+    // and payload. A constant cursor isolates the opt-in bookkeeping cost.
+    static func runRecovery() async throws {
+        for mode in [TransportMode.json, .binary] {
+            let socket = BenchmarkSocket(legacy: false)
+            let ws = try WebSocketTransport(url: "ws://localhost/bench", session: BenchmarkSession(socket))
+            defer { ws.close() }
+            try ws.setSchema(["watch": APISchema(id: 7)])
+            ws.setMode(mode)
+            ws.connect()
+            let observer = StreamObserver(onError: { _ in preconditionFailure("unexpected stream failure") })
+            let handler: SubscriptionHandler<TransportPayload> = { payload in
+                precondition(payload.data == Data([mode == .json ? 55 : 7]))
+                socket.record()
+            }
+            func open(_ recover: Bool) async throws -> (@Sendable () -> Void) {
+                if !recover {
+                    return try await ws.subscribe("watch", decoder: { $0 }, observer: observer, handler: handler)
+                }
+                return try await ws.subscribeResumable(
+                    cursor: { 0 }, observer: observer,
+                    subscribe: { _, events, receive in
+                        try await ws.subscribe("watch", decoder: { $0 }, observer: events, handler: receive)
+                    }, handler: handler)
+            }
+            let stop = try await open(false)
+            let stopResumable = try await open(true)
+            let ordinary: URLSessionWebSocketTask.Message =
+                mode == .json ? .string(#"{"$stream":1,"data":7}"#) : .data(Data([0x12, 1, 7]))
+            let resumable: URLSessionWebSocketTask.Message =
+                mode == .json ? .string(#"{"$stream":2,"data":7}"#) : .data(Data([0x12, 2, 7]))
+            TransportMetadataBenchmark.compare(
+                "Ordinary vs resumable data \(mode)", iterations: 50_000, warmup: 10_000,
+                before: { _ in
+                    socket.deliver(ordinary); return 1
+                },
+                after: { _ in
+                    socket.deliver(resumable); return 1
+                })
+            precondition(socket.receivedCount == 1_760_000)
+            stop()
+            stopResumable()
+            try await TransportMetadataBenchmark.compareAsync("Ordinary vs resumable subscribe/ACK/cancel \(mode)") {
+                try await open(false)()
+                return 1
+            } after: {
+                try await open(true)()
+                return 1
+            }
+        }
+    }
+
     static func runTerminals() async throws {
         for mode in [TransportMode.json, .binary] {
             for id in [UInt64(1), .max] {

@@ -2075,8 +2075,14 @@ final class MockWebSocketTask: LuxoWebSocketTask, @unchecked Sendable {
     private var resumed = false
     private var peerCloseCode: URLSessionWebSocketTask.CloseCode = .invalid
     var closeCode: URLSessionWebSocketTask.CloseCode { lock.withLock { peerCloseCode } }
-    func expireAccess() {
-        lock.withLock { peerCloseCode = URLSessionWebSocketTask.CloseCode(rawValue: 4001)! }
+    private var peerCloseReason: Data?
+    var closeReason: Data? { lock.withLock { peerCloseReason } }
+    func expireAccess() { disconnect(code: 4001) }
+    func disconnect(code: Int, reason: Data? = nil) {
+        lock.withLock {
+            peerCloseCode = URLSessionWebSocketTask.CloseCode(rawValue: code)!
+            peerCloseReason = reason
+        }
         deliver(.failure(URLError(.networkConnectionLost)))
     }
     private var closedWith: URLSessionWebSocketTask.CloseCode?

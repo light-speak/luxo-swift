@@ -49,6 +49,9 @@ FULL_FIXTURE_TESTS = {
     "HTTPResponseCollectorTests testBusinessRedirectsDoNotReplayCredentialsOrBody",
     "WebSocketDecodeTests testLiveGoPeerCallsKeepNativeDepthBudgetsAndRecover",
     "WebSocketDecodeTests testLiveGoPeerStreamDepthFailureOnlyRetiresItsSubscription",
+    "WebSocketTerminalTests testLiveGoServiceRestartClose",
+    "WebSocketRecoveryTests testLiveGoResubscriptionReadsAppliedCursor",
+    "WebSocketDrainTests testLiveGoDrainsBeforeOpeningReplacementSocket",
     "WebSocketRenewalTests testLiveGoExpiryRefreshAndReconnect",
     "WebSocketRenewalTests testLiveGoGatewayStreamExpiryNeverReplaysSubscriptions",
 }

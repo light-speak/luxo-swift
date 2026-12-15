@@ -58,6 +58,99 @@ final class WebSocketSubscriptionTests: XCTestCase {
         }
     }
 
+    func testWorkWaitingForTheSendLockCannotCrossAnAccountSwitch() async throws {
+        let old = MockWebSocketTask(), next = MockWebSocketTask()
+        let transport = try WebSocketTransport(
+            url: "ws://localhost/test", timeout: 0.5, session: MockWebSocketSession(sockets: [old, next]))
+        transport.connect()
+        defer { transport.close() }
+        let encoding = expectation(description: "encoder owns send lock")
+        let release = DispatchSemaphore(value: 0)
+        let request = ReentrantRequest {
+            encoding.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 2), .success)
+            transport.setToken("another-account")
+        }
+        let first = Task { try await transport.call("watch", request: request) }
+        await fulfillment(of: [encoding], timeout: 1)
+        let started = expectation(description: "call and subscriptions queued")
+        started.expectedFulfillmentCount = 3
+        enum Kind { case call, subscription, resumable }
+        let queued = [Kind.call, .subscription, .resumable].map { kind in
+            Task {
+                started.fulfill()
+                switch kind {
+                case .call: _ = try await transport.call("watch")
+                case .subscription: _ = try await transport.subscribe("watch", decoder: { $0 }) { _ in }
+                case .resumable:
+                    _ = try await transport.subscribeResumable(
+                        cursor: { 0 }, observer: StreamObserver(),
+                        subscribe: { _, events, receive in
+                            try await transport.subscribe("watch", decoder: { $0 }, observer: events, handler: receive)
+                        }
+                    ) { (_: TransportPayload) in XCTFail("unexpected data") }
+                }
+            }
+        }
+        await fulfillment(of: [started], timeout: 1)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        release.signal()
+        do { _ = try await first.value; XCTFail("sent retired request") } catch let error as LuxoError {
+            XCTAssertEqual(error.name, "ConnectionError")
+        }
+        for operation in queued {
+            do { try await operation.value; XCTFail("changed sessions") } catch let error as LuxoError {
+                XCTAssertEqual(error.name, "CancelledError")
+            }
+        }
+        XCTAssertTrue(old.sentMessages.isEmpty)
+        XCTAssertTrue(next.sentMessages.isEmpty)
+    }
+
+    func testGeneratedCallDuringDrainNeverSendsEncodedWorkOnTheOldSocket() async throws {
+        for mode in [TransportMode.json, .binary] {
+            let old = MockWebSocketTask(), fresh = MockWebSocketTask()
+            let session = MockWebSocketSession(sockets: [old, fresh])
+            let transport = try WebSocketTransport(url: "ws://localhost/test", session: session, baseBackoff: 0.001)
+            defer { transport.close() }
+            transport.setMode(mode)
+            try transport.setSchema(["watch": APISchema(id: 77)])
+            transport.connect()
+            let ack = expectation(description: "drain during encoding")
+            old.onSend = { _ in ack.fulfill() }
+            fresh.onSend = { [weak fresh] _ in
+                fresh?.deliver(.success(mode == .json ? .string(#"{"$id":2,"data":42}"#) : .data(Data([2, 2, 84]))))
+            }
+            let request = ReentrantRequest { old.deliver(.success(.data(Data([0x20])))) }
+            let pending = Task { try await transport.call("watch", request: request) }
+            await fulfillment(of: [ack], timeout: 1)
+            old.disconnect(code: 1012)
+            let result = try await pending.value
+            XCTAssertEqual(result.mode, mode)
+            XCTAssertEqual(old.sentMessages.count, 1)
+            XCTAssertEqual(old.dataMessage(at: 0), Data([0x21]))
+            XCTAssertEqual(fresh.sentMessages.count, 1)
+        }
+    }
+
+    func testEncodingCannotSendADeferredRequestPastItsDeadline() async throws {
+        let old = MockWebSocketTask(), next = MockWebSocketTask()
+        let transport = try WebSocketTransport(
+            url: "ws://localhost/test", timeout: 0.12,
+            session: MockWebSocketSession(sockets: [old, next]), baseBackoff: 0.005)
+        defer { transport.close() }
+        transport.connect()
+        old.deliver(.success(.data(Data([0x20]))))
+        let request = ReentrantRequest { Thread.sleep(forTimeInterval: 0.14) }
+        let queued = Task { try await transport.call("watch", request: request) }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        old.disconnect(code: 1012)
+        do { _ = try await queued.value; XCTFail("sent expired work") } catch let error as LuxoError {
+            XCTAssertEqual(error.name, "TimeoutError")
+        }
+        XCTAssertTrue(next.sentMessages.isEmpty)
+    }
+
     func testEncodingReconnectRejectsAReusedSocketIdentity() async throws {
         for mode in [TransportMode.json, .binary] {
             let socket = MockWebSocketTask()

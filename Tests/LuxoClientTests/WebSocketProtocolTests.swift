@@ -7,6 +7,19 @@ final class WebSocketProtocolTests: XCTestCase {
         guard case .object(let values) = try LuxoValue.decodeJSONData(Data(text.utf8)) else { return nil }
         return values
     }
+    func testBinaryFrameReadsTypeAndIDFromSlicedData() throws {
+        let buffer = Data([0xff, 0xff, 0x12, 0x81, 0x01, 0x2a])
+        let frame = try XCTUnwrap(LuxoWebSocketProtocol.decodeBinaryFrame(buffer.dropFirst(2)))
+        XCTAssertEqual(frame.type, LuxoBinaryProtocol.stream)
+        XCTAssertEqual(frame.id, 129)
+        XCTAssertEqual(frame.payload, Data([0x2a]))
+        let short = try XCTUnwrap(LuxoWebSocketProtocol.decodeBinaryFrame(Data([0, 0x12, 0x7f, 9]).dropFirst()))
+        XCTAssertEqual(short.id, 127)
+        XCTAssertEqual(short.payload, Data([9]))
+        XCTAssertNil(LuxoWebSocketProtocol.decodeBinaryFrame(buffer[2..<4]))
+        XCTAssertNil(LuxoWebSocketProtocol.decodeBinaryFrame(Data([0x20])))
+    }
+
     func testParsedRequestIDRejectsNegativeZeroWithoutRejectingZero() throws {
         for token in ["-0", "-0.0", "0e0", "true", "18446744073709551616"] {
             let value = try LuxoValue.decodeJSONData(Data(token.utf8))

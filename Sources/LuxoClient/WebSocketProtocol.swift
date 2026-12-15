@@ -1,6 +1,24 @@
 import Foundation
 
 enum LuxoWebSocketProtocol {
+    static let goAway: UInt8 = 0x20
+    static let drainAck: UInt8 = 0x21
+
+    static func upgradeURL(_ url: URL, bearer: Bool) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        var kept: [Substring] = []
+        if let query = components.percentEncodedQuery, !query.isEmpty {
+            for pair in query.split(separator: "&", omittingEmptySubsequences: false) {
+                let name = pair.prefix { $0 != "=" }.removingPercentEncoding
+                if name == "luxo_drain" || (bearer && name == "token") { continue }
+                kept.append(pair)
+            }
+        }
+        kept.append("luxo_drain=1")
+        components.percentEncodedQuery = kept.joined(separator: "&")
+        return components.url
+    }
+
     struct SubscriptionAcknowledgement {
         let id: UInt64
         let error: LuxoError?
@@ -39,7 +57,8 @@ enum LuxoWebSocketProtocol {
 
     static func decodeBinaryFrame(_ data: Data) -> BinaryFrame? {
         // Frame type is one byte, unlike the following request/subscription ID varint.
-        guard let byte = data.first else { return nil }
+        guard data.count >= 2 else { return nil }
+        let byte = data[data.startIndex]
         switch UInt64(byte) {
         case LuxoBinaryProtocol.callSuccess, LuxoBinaryProtocol.callError, LuxoBinaryProtocol.stream,
             LuxoBinaryProtocol.subscribeSuccess, LuxoBinaryProtocol.subscribeError,
@@ -48,11 +67,16 @@ enum LuxoWebSocketProtocol {
         default:
             return nil
         }
-        var decoder = Decoder(data)
-        let type = decoder.readVarint()
+        // A one-byte ID needs no varint loop. Keep the checked decoder for
+        // longer IDs, including truncation and UInt64 overflow.
+        let first = data[data.startIndex + 1]
+        if first < 0x80 {
+            return BinaryFrame(type: UInt64(byte), id: UInt64(first), payload: Data(data.dropFirst(2)))
+        }
+        guard var decoder = try? Decoder(data, offset: 1) else { return nil }
         let id = decoder.readVarint()
         guard decoder.error == nil else { return nil }
-        return BinaryFrame(type: type, id: id, payload: decoder.readRemainingData())
+        return BinaryFrame(type: UInt64(byte), id: id, payload: decoder.readRemainingData())
     }
 
     static func subscriptionAcknowledgement(_ frame: BinaryFrame) -> SubscriptionAcknowledgement? {

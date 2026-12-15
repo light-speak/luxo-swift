@@ -51,8 +51,8 @@ enum WebSocketFrameBenchmark {
         case .bool(let value): return value
         case .int(let value): return value
         case .float(let value): return value
-        case .jsonNumber:
-            throw LuxoError(code: 0, message: "raw JSON numbers are outside the frozen fixture", name: "BenchmarkError")
+        case .jsonNumber, .json:
+            throw LuxoError(code: 0, message: "raw JSON values are outside the frozen fixture", name: "BenchmarkError")
         case .string(let value): return value
         case .bytes(let value): return value.base64EncodedString()
         case .array(let values): return try values.map { try previousFoundation($0) }
