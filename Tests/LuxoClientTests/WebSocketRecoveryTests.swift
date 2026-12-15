@@ -540,9 +540,12 @@ final class WebSocketRecoveryTests: XCTestCase {
             acknowledge(old)
             let gate = WebSocketWait()
             let acknowledged = expectation(description: "subscribed")
+            let settled = expectation(description: "setup cancelled before factory returns")
+            let cleaned = interrupt == .factory ? nil : expectation(description: "late handle released")
             let observer = unexpectedTerminal
             let opening = Task {
-                try await transport.subscribeResumable(
+                defer { settled.fulfill() }
+                return try await transport.subscribeResumable(
                     cursor: { 0 }, observer: observer,
                     subscribe: { _, events, receive in
                         let stop = try await transport.subscribe(
@@ -550,7 +553,9 @@ final class WebSocketRecoveryTests: XCTestCase {
                         acknowledged.fulfill()
                         try await Task.detached { try await gate.wait() }.value
                         if interrupt == .factory { throw URLError(.cannotDecodeContentData) }
-                        return stop
+                        return {
+                            stop(); cleaned?.fulfill()
+                        }
                     }
                 ) { (_: TransportPayload) in XCTFail("stale data") }
             }
@@ -563,6 +568,7 @@ final class WebSocketRecoveryTests: XCTestCase {
                 XCTAssertEqual(old.sentMessages.count, 2, "the factory is still suspended")
             case .factory: break
             }
+            if interrupt != .factory { await fulfillment(of: [settled], timeout: 1) }
             gate.finish(.success(()))
             do {
                 let stop = try await opening.value
@@ -574,9 +580,215 @@ final class WebSocketRecoveryTests: XCTestCase {
                 XCTAssertTrue(interrupt == .factory)
                 XCTAssertEqual(error.code, .cannotDecodeContentData)
             }
+            if let cleaned {
+                await fulfillment(of: [cleaned], timeout: 1)
+            } else {
+                await fulfillment(of: [settled], timeout: 1)
+            }
             XCTAssertEqual(old.sentMessages.count, interrupt == .cancel || interrupt == .factory ? 2 : 1)
             XCTAssertTrue(fresh.sentMessages.isEmpty)
         }
+    }
+
+    func testInitialCursorCannotDelayCancellationOrRetainTheTransport() async throws {
+        enum Interrupt: CaseIterable { case account, close, cancel, closeAfterDisconnect }
+        for interrupt in Interrupt.allCases {
+            let old = MockWebSocketTask(), fresh = MockWebSocketTask()
+            var transport: WebSocketTransport? = try connected([old, fresh])
+            let retained = { [weak transport] in transport }
+            let gate = WebSocketWait()
+            let reading = expectation(description: "cursor pending")
+            let settled = WebSocketWait()
+            let released = expectation(description: "cursor returned")
+            let observer = unexpectedTerminal
+            let opening = Task { [transport = try XCTUnwrap(transport)] in
+                defer { settled.finish(.success(())) }
+                return try await transport.subscribeResumable(
+                    cursor: {
+                        reading.fulfill()
+                        try await Task.detached { try await gate.wait() }.value
+                        released.fulfill()
+                        return 0
+                    }, observer: observer,
+                    subscribe: { _, events, receive in
+                        try await transport.subscribe("watch", decoder: { $0 }, observer: events, handler: receive)
+                    }
+                ) { (_: TransportPayload) in XCTFail("stale value") }
+            }
+            await fulfillment(of: [reading], timeout: 1)
+            switch interrupt {
+            case .account: transport?.setToken("other")
+            case .close: transport?.close()
+            case .cancel: opening.cancel()
+            case .closeAfterDisconnect:
+                old.disconnect(code: 1006)
+                transport?.close()
+            }
+            transport = nil
+            defer { gate.finish(.success(())) }
+            try await settled.wait(until: .now() + 1)
+            do { _ = try await opening.value; XCTFail("retired setup succeeded") } catch is CancellationError {}
+            XCTAssertNil(retained())
+            gate.finish(.success(()))
+            await fulfillment(of: [released], timeout: 1)
+            XCTAssertTrue(old.sentMessages.isEmpty)
+            XCTAssertTrue(fresh.sentMessages.isEmpty)
+        }
+    }
+
+    func testSuspendedFactoryDoesNotKeepTheCursorOrHandlerAliveAfterCancellation() async throws {
+        let socket = MockWebSocketTask()
+        var transport: WebSocketTransport? = try connected([socket])
+        let retained = { [weak transport] in transport }
+        acknowledge(socket)
+        let gate = WebSocketWait(), entered = WebSocketWait(), settled = WebSocketWait(), late = WebSocketWait()
+        let observer = unexpectedTerminal
+        let opening = Task { [transport = try XCTUnwrap(transport)] in
+            defer { settled.finish(.success(())) }
+            return try await transport.subscribeResumable(
+                cursor: { withExtendedLifetime(transport) { 0 } }, observer: observer,
+                subscribe: { [weak transport] _, events, receive in
+                    guard
+                        let stop = try await transport?.subscribe(
+                            "watch", decoder: { $0 }, observer: events, handler: receive)
+                    else { throw CancellationError() }
+                    entered.finish(.success(()))
+                    try await Task.detached { try await gate.wait() }.value
+                    return {
+                        stop(); late.finish(.success(()))
+                    }
+                }
+            ) { (_: TransportPayload) in transport.close() }
+        }
+        defer { gate.finish(.success(())) }
+        try await entered.wait(until: .now() + 1)
+        transport = nil
+        opening.cancel()
+        try await settled.wait(until: .now() + 1)
+        do { _ = try await opening.value; XCTFail("setup succeeded") } catch is CancellationError {}
+        XCTAssertNil(retained())
+        gate.finish(.success(()))
+        try await late.wait(until: .now() + 1)
+        XCTAssertEqual(socket.sentMessages.count, 2)
+    }
+
+    func testSlowApplicationCancellationHandlerDoesNotBlockSetupRetirement() async throws {
+        let transport = try connected([MockWebSocketTask()])
+        let entered = WebSocketWait(), cancelling = WebSocketWait(), settled = WebSocketWait()
+        let release = DispatchSemaphore(value: 0)
+        let observer = unexpectedTerminal
+        let opening = Task {
+            defer { settled.finish(.success(())) }
+            return try await transport.subscribeResumable(
+                cursor: {
+                    try await withTaskCancellationHandler {
+                        entered.finish(.success(()))
+                        try await Task.sleep(nanoseconds: 5_000_000_000)
+                        return 0
+                    } onCancel: {
+                        cancelling.finish(.success(()))
+                        _ = release.wait(timeout: .now() + 3)
+                    }
+                }, observer: observer,
+                subscribe: { _, _, _ in
+                    XCTFail("unexpected subscription"); return {}
+                }
+            ) { (_: TransportPayload) in XCTFail("unexpected value") }
+        }
+        defer { release.signal() }
+        try await entered.wait(until: .now() + 1)
+        transport.close()
+        try await cancelling.wait(until: .now() + 1)
+        try await settled.wait(until: .now() + 1)
+        do { _ = try await opening.value; XCTFail("setup succeeded") } catch is CancellationError {}
+    }
+
+    func testOneAttemptCannotClaimTwoSubscriptionsOrRestartAfterClose() async throws {
+        let socket = MockWebSocketTask()
+        let transport = try connected([socket])
+        acknowledge(socket)
+        let callbacks = AsyncStream<StreamObserver>.makeStream()
+        let stop = try await transport.subscribeResumable(
+            cursor: { 0 }, observer: unexpectedTerminal,
+            subscribe: { _, events, receive in
+                let stop = try await transport.subscribe("watch", decoder: { $0 }, observer: events, handler: receive)
+                do {
+                    _ = try await transport.subscribe("watch", decoder: { $0 }, observer: events, handler: receive)
+                    XCTFail("duplicate subscription")
+                } catch is CancellationError {}
+                callbacks.continuation.yield(events)
+                callbacks.continuation.finish()
+                return stop
+            }
+        ) { (_: TransportPayload) in XCTFail("unexpected data") }
+        transport.close()
+        for await events in callbacks.stream {
+            events.onError?(LuxoError(code: 503, message: "late", name: "ServiceRestart"))
+        }
+        stop()
+        XCTAssertEqual(socket.sentMessages.count, 1)
+    }
+
+    func testRetiredFactoryCannotStopAnAcknowledgedReplacement() async throws {
+        for suspended in [1, 2] {
+            for throwsLate in [false, true] {
+                try await verifyRetiredFactory(suspended: suspended, throwsLate: throwsLate)
+            }
+        }
+    }
+
+    private func verifyRetiredFactory(suspended: Int, throwsLate: Bool) async throws {
+        let socket = MockWebSocketTask()
+        let transport = try connected([socket])
+        defer { transport.close() }
+        acknowledge(socket)
+        let attempts = RecoveryLog(), values = RecoveryLog()
+        let gate = WebSocketWait(), settled = WebSocketWait()
+        defer { gate.finish(.success(())) }
+        let ready = (1...(suspended + 1)).map { expectation(description: "ACK \($0)") }
+        let released = expectation(description: "retired factory released")
+        let observer = unexpectedTerminal
+        let opening = Task {
+            defer { settled.finish(.success(())) }
+            return try await transport.subscribeResumable(
+                cursor: {
+                    attempts.record(1); return attempts.count
+                },
+                observer: observer,
+                subscribe: { index, events, receive in
+                    let stop = try await transport.subscribe(
+                        "watch", decoder: { $0 }, observer: events, handler: receive)
+                    ready[index - 1].fulfill()
+                    guard index == suspended else { return stop }
+                    try await Task.detached { try await gate.wait() }.value
+                    if throwsLate { released.fulfill(); throw URLError(.badServerResponse) }
+                    return {
+                        stop(); released.fulfill()
+                    }
+                }
+            ) { (_: TransportPayload) in values.record(1) }
+        }
+        for index in 1...suspended {
+            await fulfillment(of: [ready[index - 1]], timeout: 1)
+            socket.deliver(.success(restart(.json, index)))
+        }
+        await fulfillment(of: [ready[suspended]], timeout: 1)
+        try await settled.wait(until: .now() + 1)
+        let stop = try await opening.value
+        socket.deliver(.success(item(.json, suspended + 1)))
+        XCTAssertEqual(values.count, 1)
+        let unexpected = expectation(description: "replacement cancelled by retired attempt")
+        unexpected.isInverted = true
+        socket.onSend = { _ in unexpected.fulfill() }
+        gate.finish(.success(()))
+        await fulfillment(of: [released], timeout: 1)
+        await fulfillment(of: [unexpected], timeout: 0.05)
+        socket.onSend = nil
+        socket.deliver(.success(item(.json, suspended + 1)))
+        XCTAssertEqual(values.count, 2)
+        XCTAssertEqual(socket.sentMessages.count, suspended + 1)
+        stop()
+        XCTAssertEqual(socket.sentMessages.count, suspended + 2)
     }
 
     func testRecoveryOwnsAcknowledgedSubscriptionWhileFactoryIsSuspended() async throws {

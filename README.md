@@ -356,11 +356,17 @@ restart. Five consecutive recoveries are allowed. Delivery of data resets
 the limit. A failed setup, cursor error, normal end or other error stops recovery.
 Initial failures throw. Later failures reach the observer. **Keep the returned
 closure alive** for the lifetime of a resumable stream. Calling or releasing it
-also cancels pending recovery. Closing, replacing the connection or changing
-credentials invalidates the old recovery. If the factory suspends after the
-subscription is acknowledged, cancellation still unsubscribes immediately. A
-factory returning after the transport has closed or changed accounts cannot
-return a usable handle to that retired session.
+also cancels pending recovery. Cancelling the initial task, closing the transport,
+explicitly replacing the connection or changing accounts ends pending setup with
+`CancellationError` without waiting for a cursor read or factory to return. A
+terminal frame after the ACK counts as successful setup. A late handle is
+cancelled and a late error cannot stop a replacement subscription. Application
+code that ignores cancellation still owns any resources it captured.
+
+取消首次建立任务、关闭连接、主动替换连接或切换账号时，尚未完成的建立操作会立即
+抛出 `CancellationError`，无需等游标读取或订阅工厂返回。ACK 后收到终帧仍算建立成功。
+旧工厂迟到的句柄会被取消，迟到的异常不会中断新订阅。应用代码应响应取消并限制
+外部 I/O 的等待时间，否则它自己捕获的资源仍可能被占用。
 
 #### Stream termination
 
