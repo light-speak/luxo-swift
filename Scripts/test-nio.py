@@ -91,6 +91,18 @@ def test_count(text, full):
     return int(counts[-1])
 
 
+def failure_excerpt(text):
+    # XCTest emits the assertion next to the failed case, often far before the final summary.
+    tail = text[-8000:]
+    start = len(text) - len(tail)
+    failures = []
+    for match in re.finditer(r"^.*(?:\.swift:\d+(?::\d+)?: error:|Test Case '.+' failed).*", text, re.MULTILINE):
+        if match.start() >= start or len(failures) == 20:
+            break
+        failures.append(match.group()[:600])
+    return "\n".join([*failures, tail])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="Run all tests with TLS fixtures available")
@@ -131,7 +143,9 @@ def main():
                      "swift-build.log", "test.log"):
             log = output / name
             if log.is_file():
-                print(f"{name}:\n{log.read_text(errors='replace')[-8000:]}", flush=True)
+                text = log.read_text(errors="replace")
+                excerpt = failure_excerpt(text) if name == "test.log" else text[-8000:]
+                print(f"{name}:\n{excerpt}", flush=True)
         raise
     finally:
         try:

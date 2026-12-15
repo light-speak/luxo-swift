@@ -59,26 +59,26 @@ final class WebSocketSubscriptionTests: XCTestCase {
     }
 
     func testWorkWaitingForTheSendLockCannotCrossAnAccountSwitch() async throws {
-        let old = MockWebSocketTask(), next = MockWebSocketTask()
-        let transport = try WebSocketTransport(
-            url: "ws://localhost/test", timeout: 0.5, session: MockWebSocketSession(sockets: [old, next]))
-        transport.connect()
-        defer { transport.close() }
-        let encoding = expectation(description: "encoder owns send lock")
-        let release = DispatchSemaphore(value: 0)
-        let request = ReentrantRequest {
-            encoding.fulfill()
-            XCTAssertEqual(release.wait(timeout: .now() + 2), .success)
-            transport.setToken("another-account")
-        }
-        let first = Task { try await transport.call("watch", request: request) }
-        await fulfillment(of: [encoding], timeout: 1)
-        let started = expectation(description: "call and subscriptions queued")
-        started.expectedFulfillmentCount = 3
-        enum Kind { case call, subscription, resumable }
-        let queued = [Kind.call, .subscription, .resumable].map { kind in
-            Task {
-                started.fulfill()
+        enum Kind: CaseIterable { case call, subscription, resumable }
+        for kind in Kind.allCases {
+            let old = MockWebSocketTask(), next = MockWebSocketTask()
+            let transport = try WebSocketTransport(
+                url: "ws://localhost/test", timeout: 0.5, session: MockWebSocketSession(sockets: [old, next]))
+            defer { transport.close() }
+            let installing = expectation(description: "socket installed under sendOrder")
+            let release = DispatchSemaphore(value: 0)
+            // Hold sendOrder on a dispatch worker. Swift may have just one
+            // cooperative thread, which the request blocks until rotation.
+            old.onResume = { [weak transport] in
+                installing.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 2), .success)
+                transport?.setToken("another-account")
+            }
+            DispatchQueue.global().async { transport.connect() }
+            await fulfillment(of: [installing], timeout: 1)
+            // Release from outside the Swift executor, even under contention.
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) { release.signal() }
+            do {
                 switch kind {
                 case .call: _ = try await transport.call("watch")
                 case .subscription: _ = try await transport.subscribe("watch", decoder: { $0 }) { _ in }
@@ -90,19 +90,30 @@ final class WebSocketSubscriptionTests: XCTestCase {
                         }
                     ) { (_: TransportPayload) in XCTFail("unexpected data") }
                 }
-            }
-        }
-        await fulfillment(of: [started], timeout: 1)
-        try await Task.sleep(nanoseconds: 20_000_000)
-        release.signal()
-        do { _ = try await first.value; XCTFail("sent retired request") } catch let error as LuxoError {
-            XCTAssertEqual(error.name, "ConnectionError")
-        }
-        for operation in queued {
-            do { try await operation.value; XCTFail("changed sessions") } catch let error as LuxoError {
+                XCTFail("changed sessions")
+            } catch let error as LuxoError {
                 XCTAssertEqual(error.name, "CancelledError")
             }
+            XCTAssertTrue(next.isResumed)
+            XCTAssertTrue(old.sentMessages.isEmpty)
+            XCTAssertTrue(next.sentMessages.isEmpty)
         }
+    }
+
+    func testAccountSwitchDuringEncodingRetiresTheOriginalCall() async throws {
+        let old = MockWebSocketTask(), next = MockWebSocketTask()
+        let transport = try WebSocketTransport(
+            url: "ws://localhost/test", session: MockWebSocketSession(sockets: [old, next]))
+        transport.connect()
+        defer { transport.close() }
+        let request = ReentrantRequest { transport.setToken("another-account") }
+        do {
+            _ = try await transport.call("watch", request: request)
+            XCTFail("sent retired request")
+        } catch let error as LuxoError {
+            XCTAssertEqual(error.name, "ConnectionError")
+        }
+        XCTAssertTrue(next.isResumed)
         XCTAssertTrue(old.sentMessages.isEmpty)
         XCTAssertTrue(next.sentMessages.isEmpty)
     }
