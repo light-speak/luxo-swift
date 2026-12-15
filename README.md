@@ -253,10 +253,12 @@ existing Go WebSocket dependency. Its source-checked reports stay under `.tmp/`;
 the harness closes its owned process and removes its executable after each run.
 
 `WebSocketTransport.onTokenExpired` can return a new access token after the server
-closes an expired connection with code `4001`. New calls wait for that renewal;
-old calls and subscriptions terminate and are never replayed. Renewal timeout or
-failure stops reconnecting with expired credentials. Closing the transport or
-calling `setToken` invalidates late renewal results.
+closes an expired connection with code `4001`. New calls wait for renewal.
+If expiry interrupts a rollout, work still waiting to send keeps its original
+deadline and can use the renewed connection. Sent calls and subscriptions
+terminate without replay. A failed or timed-out renewal also fails the waiters.
+Closing the transport or setting a different token invalidates a late renewal
+result. Setting the same token again leaves an active renewal in progress.
 
 The SDK reserves the WebSocket query parameter `luxo_drain=1`. A compatible
 Luvia gateway can announce a rollout using a one-byte Binary `0x20` control
@@ -355,7 +357,10 @@ the limit. A failed setup, cursor error, normal end or other error stops recover
 Initial failures throw. Later failures reach the observer. **Keep the returned
 closure alive** for the lifetime of a resumable stream. Calling or releasing it
 also cancels pending recovery. Closing, replacing the connection or changing
-credentials invalidates the old recovery.
+credentials invalidates the old recovery. If the factory suspends after the
+subscription is acknowledged, cancellation still unsubscribes immediately. A
+factory returning after the transport has closed or changed accounts cannot
+return a usable handle to that retired session.
 
 #### Stream termination
 

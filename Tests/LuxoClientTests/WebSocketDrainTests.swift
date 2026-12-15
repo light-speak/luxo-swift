@@ -184,6 +184,80 @@ final class WebSocketDrainTests: XCTestCase {
         XCTAssertTrue(last.sentMessages.isEmpty)
     }
 
+    func testExpiryDuringDrainKeepsOnlyUnsentWorkInTheSameAccount() async throws {
+        for mode in [TransportMode.json, .binary] {
+            let old = MockWebSocketTask(), next = MockWebSocketTask()
+            let session = MockWebSocketSession(sockets: [old, next])
+            let transport = try WebSocketTransport(
+                url: "ws://localhost/test", token: "old", timeout: 1, session: session)
+            defer { transport.close() }
+            try transport.setSchema(["echo": APISchema(id: 77)])
+            transport.setMode(mode)
+            let gate = WebSocketWait()
+            let refreshing = expectation(description: "renewal started")
+            transport.onTokenExpired = {
+                refreshing.fulfill()
+                try? await gate.wait()
+                return "renewed"
+            }
+            transport.connect()
+            let sent = expectation(description: "in-flight write")
+            old.onSend = { _ in sent.fulfill() }
+            let writing = Task { try await transport.call("echo") }
+            await fulfillment(of: [sent], timeout: 1)
+            old.onSend = nil
+            startDrain(old)
+            let fresh = Task { try await transport.call("echo") }
+            let subscription = Task { try await transport.subscribe("echo", decoder: { $0 }) { _ in } }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            answerRequests(next)
+            old.expireAccess()
+            await fulfillment(of: [refreshing], timeout: 1)
+            do { _ = try await writing.value; XCTFail("replayed a write") } catch let error as LuxoError {
+                XCTAssertEqual(error.name, "Unauthorized")
+            }
+            transport.setToken("old")
+            XCTAssertFalse(next.isResumed)
+            gate.finish(.success(()))
+            _ = try await fresh.value
+            let stop = try await subscription.value
+            XCTAssertEqual(session.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer renewed")
+            XCTAssertEqual(old.sentMessages.count, 2)
+            XCTAssertEqual(next.sentMessages.count, 2)
+            stop()
+            XCTAssertEqual(next.sentMessages.count, 3)
+        }
+    }
+
+    func testDrainWaiterDoesNotOutliveFailedRenewalOrAccountReplacement() async throws {
+        enum Outcome { case failed, changed, closed, noCallback }
+        for outcome in [Outcome.failed, .changed, .closed, .noCallback] {
+            let old = MockWebSocketTask(), next = MockWebSocketTask()
+            let transport = try connected([old, next])
+            defer { transport.close() }
+            let gate = WebSocketWait()
+            if outcome != .noCallback {
+                transport.onTokenExpired = {
+                    try? await gate.wait()
+                    return nil
+                }
+            }
+            startDrain(old)
+            let fresh = Task { try await transport.call("echo") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            old.expireAccess()
+            if outcome == .changed { transport.setToken("other") }
+            if outcome == .closed { transport.close() }
+            gate.finish(.success(()))
+            do { _ = try await fresh.value; XCTFail("transferred a stale call") } catch let error as LuxoError {
+                XCTAssertEqual(
+                    error.name, outcome == .failed || outcome == .noCallback ? "Unauthorized" : "CancelledError")
+                if outcome == .failed { XCTAssertEqual(error.message, "token renewal failed") }
+            }
+            XCTAssertTrue(next.sentMessages.isEmpty)
+        }
+    }
+
     func testOrdinaryDisconnectDuringDrainFailsWaiters() async throws {
         let socket = MockWebSocketTask()
         let transport = try connected([socket])

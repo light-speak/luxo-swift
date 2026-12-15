@@ -204,6 +204,8 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
 
     public func setToken(_ token: String) {
         sendOrder.withLock {
+            // Reapplying an expired token must not abort its in-flight refresh.
+            if lock.withLock({ self.token == token && renewal != nil }) { return }
             let (renewal, refresh, retired, changed) = lock.withLock {
                 let changed = self.token != token
                 self.token = token
@@ -393,12 +395,14 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
                     api, params: params, subscription: true, attempt: attempt, admission: admission)
                 let timer = try lock.withLock {
                     try validateRequestLocked(request.context, attempt: attempt, admission: admission)
-                    // The factory can suspend or hop to an independent task.
-                    // Check both its account and its attempt at the final send.
-                    if let accepts = observer?.acceptsSession, !accepts(recovery?.session) {
+                    let id = request.context.id
+                    // The factory can suspend even after receiving the ACK.
+                    // Claim cleanup before sending, while the account and ID are fixed.
+                    if let claim = observer?.claimSubscription,
+                        !claim(recovery?.session, { [weak self] in self?.unsubscribe(id) })
+                    {
                         throw CancellationError()
                     }
-                    let id = request.context.id
                     attempt.id = id
                     let timer = subscriptionTimeout(id, api: api)
                     subscriptions[id] = Subscription(
@@ -944,8 +948,15 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
             guard let waiting else { return }
             socket.cancel(with: .goingAway, reason: nil)
             finishPending(waiting, error: error, subscriptionError: subscriptionError)
-            if subscriptionError.name != "ServiceRestart" { invalidateRecovery(subscriptionError) }
-            if expired { beginRenewal() } else { scheduleReconnect() }
+            if expired {
+                beginRenewal()
+                // Keep only unsent drain waiters through a same-account refresh.
+                // Pending writes and acknowledged subscriptions stay retired.
+                if !lock.withLock({ drain != nil && renewal != nil }) { invalidateRecovery(subscriptionError) }
+            } else {
+                if subscriptionError.name != "ServiceRestart" { invalidateRecovery(subscriptionError) }
+                scheduleReconnect()
+            }
             notifyDisconnected(waiting.observers, error: subscriptionError)
         }
     }
@@ -998,6 +1009,7 @@ public final class WebSocketTransport: Transport, @unchecked Sendable {
             guard let state else { return }
             state.0?.cancel()
             if let error = state.1 {
+                invalidateRecovery(error)
                 waiting.finish(.failure(error))
             } else {
                 openConnection(); waiting.finish(.success(()))
