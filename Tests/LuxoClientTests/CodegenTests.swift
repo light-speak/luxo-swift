@@ -13,6 +13,28 @@ final class CodegenTests: XCTestCase {
     }
 
     #if os(macOS) || os(Linux)
+        // Swift Build places the module and a single object beside the test bundle.
+        // Native SwiftPM keeps the module and per-source objects in separate directories.
+        private var products: URL {
+            Bundle(for: CodegenTests.self).bundleURL.deletingLastPathComponent()
+        }
+
+        private var modules: URL {
+            if FileManager.default.fileExists(atPath: products.appendingPathComponent("LuxoClient.swiftmodule").path) {
+                return products
+            }
+            return products.appendingPathComponent("Modules")
+        }
+
+        private func clientObjects() throws -> [String] {
+            if modules == products {
+                return [products.appendingPathComponent("LuxoClient.o").path]
+            }
+            return try FileManager.default.contentsOfDirectory(
+                at: products.appendingPathComponent("LuxoClient.build"), includingPropertiesForKeys: nil
+            ).filter { $0.lastPathComponent.hasSuffix(".swift.o") }.map(\.path)
+        }
+
         func testGeneratedTypeMetadataIsValidSwiftSource() throws {
             let document = #"""
                 {"models":{"Item":{"name":"Item","fields":[{"id":1,"name":"label","type":"String","typeName":"writer's \"edition\".txt"}]}},
@@ -116,11 +138,8 @@ final class CodegenTests: XCTestCase {
             for (name, source) in sources {
                 try source.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
             }
-            let build = Bundle(for: CodegenTests.self).bundleURL.deletingLastPathComponent()
-            let objects = try FileManager.default.contentsOfDirectory(
-                at: build.appendingPathComponent("LuxoClient.build"), includingPropertiesForKeys: nil
-            )
-            .filter { $0.lastPathComponent.hasSuffix(".swift.o") }.map(\.path)
+            let objects = try clientObjects()
+            XCTAssertFalse(objects.isEmpty)
             let executable = directory.appendingPathComponent("consumer")
             let log = directory.appendingPathComponent("consumer.log")
             XCTAssertTrue(FileManager.default.createFile(atPath: log.path, contents: nil))
@@ -130,7 +149,7 @@ final class CodegenTests: XCTestCase {
             command.arguments =
                 [
                     "swiftc", "-profile-generate", "-parse-as-library", "-swift-version", "6", "-warnings-as-errors",
-                    "-I", build.appendingPathComponent("Modules").path,
+                    "-I", modules.path,
                 ]
                 + sources.keys.sorted().map { directory.appendingPathComponent($0).path } + objects + [
                     "-o", executable.path,
@@ -181,8 +200,6 @@ final class CodegenTests: XCTestCase {
             for (name, source) in sources {
                 try source.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
             }
-            let modules = Bundle(for: CodegenTests.self).bundleURL.deletingLastPathComponent().appendingPathComponent(
-                "Modules")
             let log = directory.appendingPathComponent("typecheck.log")
             XCTAssertTrue(FileManager.default.createFile(atPath: log.path, contents: nil))
             let output = try FileHandle(forWritingTo: log)
@@ -232,8 +249,6 @@ final class CodegenTests: XCTestCase {
             for (name, source) in sources {
                 try source.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
             }
-            let modules = Bundle(for: CodegenTests.self).bundleURL.deletingLastPathComponent().appendingPathComponent(
-                "Modules")
             let log = directory.appendingPathComponent("typecheck.log")
             XCTAssertTrue(FileManager.default.createFile(atPath: log.path, contents: nil))
             let output = try FileHandle(forWritingTo: log)

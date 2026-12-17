@@ -128,7 +128,7 @@ Pin the SDK to a published release.
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/light-speak/luxo-swift.git", exact: "1.0.0-beta.1")
+    .package(url: "https://github.com/light-speak/luxo-swift.git", exact: "1.0.0-beta.2")
 ]
 
 // Target
