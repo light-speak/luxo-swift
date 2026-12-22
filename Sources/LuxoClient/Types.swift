@@ -525,6 +525,21 @@ public struct LuxoField: Codable, Sendable {
     public let nullable: Bool?
     public let isList: Bool?
     public let relation: Bool?
+    public let hasDefault: Bool?
+
+    init(
+        id: Int, name: String, type: String, typeName: String?, nullable: Bool?, isList: Bool?, relation: Bool?,
+        hasDefault: Bool? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.type = type
+        self.typeName = typeName
+        self.nullable = nullable
+        self.isList = isList
+        self.relation = relation
+        self.hasDefault = hasDefault
+    }
 }
 
 public struct LuxoAPI: Codable, Sendable {

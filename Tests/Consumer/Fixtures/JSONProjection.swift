@@ -402,8 +402,12 @@ private func verifyProjectionExceptions() throws {
     guard try nulls[0].bio.requireValue() == nil else { throw projectionFailure("selected null changed") }
     let generic = try decoder.decode([JSONValue].self, from: Data(#"[{}, {"unknown":{}}]"#.utf8))
     guard generic.count == 2 else { throw projectionFailure("generic JSON restricted") }
-    let inputs = try decoder.decode([ProfileInput].self, from: Data(#"[{"name":"input"}]"#.utf8))
+    let inputs = try decoder.decode([ProfileInput].self, from: Data(#"[{"name":"input","bio":null}]"#.utf8))
     guard inputs[0].name == "input", inputs[0].bio == nil else { throw projectionFailure("input changed") }
+    do {
+        _ = try decoder.decode([ProfileInput].self, from: Data(#"[{"name":"input"}]"#.utf8))
+        throw projectionFailure("required nullable input was omitted")
+    } catch DecodingError.keyNotFound(let key, _) where key.stringValue == "bio" {}
 }
 
 private func rejectJSONProjection<Value>(
@@ -458,16 +462,22 @@ private func verifyGeneratedJSONDepth() throws {
     let decoder = LuxoJSONDecoder()
     let json = String(repeating: "[", count: 128) + "null" + String(repeating: "]", count: 128)
     let leaf = "{\"metadata\":\(json),\"documents\":[\(json)]}"
+    let inputLeaf = "{\"metadata\":\(json),\"documents\":[\(json)],\"child\":null,\"children\":null,\"depth\":null}"
     _ = try decoder.decode(DepthNode.self, from: Data(leaf.utf8))
-    _ = try decoder.decode(DepthNodeInput.self, from: Data(leaf.utf8))
+    _ = try decoder.decode(DepthNodeInput.self, from: Data(inputLeaf.utf8))
     _ = try decoder.decode([DepthNode].self, from: Data("[\(leaf)]".utf8))
     _ = try decoder.decode(
         Page<DepthNode>.self, from: Data("{\"items\":[\(leaf)],\"total\":1,\"page\":1,\"pageSize\":1}".utf8))
     _ = try decoder.decode(Cursor<DepthNode>.self, from: Data("{\"items\":[\(leaf)],\"hasMore\":false}".utf8))
-    for (open, close) in [("{\"child\":", "}"), ("{\"children\":[", "]}")] {
+    let nullableFields = "\"metadata\":null,\"documents\":null,\"depth\":null}"
+    for (open, close, inputClose) in [
+        ("{\"child\":", "}", ",\"children\":null,\(nullableFields)"),
+        ("{\"children\":[", "]}", "],\"child\":null,\(nullableFields)"),
+    ] {
         let valid = String(repeating: open, count: 63) + leaf + String(repeating: close, count: 63)
+        let validInput = String(repeating: open, count: 63) + inputLeaf + String(repeating: inputClose, count: 63)
         _ = try decoder.decode(DepthNode.self, from: Data(valid.utf8))
-        _ = try decoder.decode([DepthNodeInput].self, from: Data("[\(valid)]".utf8))
+        _ = try decoder.decode([DepthNodeInput].self, from: Data("[\(validInput)]".utf8))
         try rejectGeneratedDepth(open + valid + close)
         try rejectGeneratedDepth("{\"child\":\(open + valid + close),\"child\":null}")
     }
@@ -510,9 +520,10 @@ private func writeDepthJSON(_ layers: Int) -> JSONValue {
 
 private func writeDepthInput(_ layers: Int, lists: Bool, json: Int) -> DepthNodeInput {
     let value = writeDepthJSON(json)
-    var node = DepthNodeInput(metadata: value, documents: [value], children: [], depth: "leaf")
+    var node = DepthNodeInput(metadata: value, documents: [value], child: nil, children: [], depth: "leaf")
     for _ in 1..<layers {
-        node = lists ? DepthNodeInput(children: [node]) : DepthNodeInput(child: node)
+        node = DepthNodeInput(
+            metadata: nil, documents: nil, child: lists ? nil : node, children: lists ? [node] : nil, depth: nil)
     }
     return node
 }
@@ -548,7 +559,9 @@ private func verifyGeneratedModelWriteDepth() async throws {
             let input = writeDepthInput(layers, lists: lists, json: 128)
             let output = writeDepthOutput(layers, lists: lists, json: 128)
             let limit: Int? = layers > 64 ? 64 : nil
-            let expected = limit == nil ? try writeDepthJSONBytes(layers, lists: lists, json: 128) : nil
+            let expected = limit == nil ? try writeDepthJSONBytes(layers, lists: lists, json: 128, input: true) : nil
+            let expectedOutput =
+                limit == nil ? try writeDepthJSONBytes(layers, lists: lists, json: 128, input: false) : nil
             let label = "model\(layers),lists=\(lists)"
             checkModelWrite("Binary \(label)", limit: limit, failures: &failures) {
                 var encoder = Encoder()
@@ -567,7 +580,7 @@ private func verifyGeneratedModelWriteDepth() async throws {
             }
             checkModelWrite("output Codable \(label)", limit: limit, failures: &failures) {
                 let data = try LuxoJSONEncoder().encode(output)
-                if let expected, data != expected { throw projectionFailure("output model JSON changed") }
+                if let expectedOutput, data != expectedOutput { throw projectionFailure("output model JSON changed") }
             }
             try await checkGeneratedWriteRequest(
                 input, limit: limit, label: label, expected: expected, failures: &failures)
@@ -665,10 +678,19 @@ private func checkUnregisteredWriteRequest(
     if sent != (limit == nil ? 1 : 0) { failures.append("unregistered JSON,\(label): sent \(sent)") }
 }
 
-private func writeDepthJSONBytes(_ layers: Int, lists: Bool, json: Int) throws -> Data {
+private func writeDepthJSONBytes(_ layers: Int, lists: Bool, json: Int, input: Bool) throws -> Data {
     let raw = String(decoding: try writeDepthJSON(json).jsonData(), as: UTF8.self)
-    var text = "{\"children\":[],\"depth\":\"leaf\",\"documents\":[\(raw)],\"metadata\":\(raw)}"
-    for _ in 1..<layers { text = lists ? "{\"children\":[\(text)]}" : "{\"child\":\(text)}" }
+    let leafChild = input ? "\"child\":null," : ""
+    var text = "{\(leafChild)\"children\":[],\"depth\":\"leaf\",\"documents\":[\(raw)],\"metadata\":\(raw)}"
+    for _ in 1..<layers {
+        if input {
+            let child = lists ? "null" : text
+            let children = lists ? "[\(text)]" : "null"
+            text = "{\"child\":\(child),\"children\":\(children),\"depth\":null,\"documents\":null,\"metadata\":null}"
+        } else {
+            text = lists ? "{\"children\":[\(text)]}" : "{\"child\":\(text)}"
+        }
+    }
     return Data(text.utf8)
 }
 

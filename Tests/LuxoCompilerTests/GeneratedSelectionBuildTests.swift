@@ -153,10 +153,20 @@ final class GeneratedSelectionBuildTests: XCTestCase {
                 precondition(error.name == "DecodeError")
             }
         }
-        let input = NodeInput(child: NodeInput())
+        let input = NodeInput(child: NodeInput(child: nil, parent: nil), parent: nil)
         var encoder = Encoder()
         try input.writeLuxo(to: &encoder)
-        precondition(!encoder.data.isEmpty)
+        precondition(encoder.data == Data([0, 1, 1, 0, 1, 0, 2, 0, 0, 2, 0, 0]))
+        let jsonEncoder = JSONEncoder()
+        jsonEncoder.outputFormatting = [.sortedKeys]
+        let encoded = try jsonEncoder.encode(input)
+        precondition(encoded == Data(#"{"child":{"child":null,"parent":null},"parent":null}"#.utf8))
+        do {
+            _ = try JSONDecoder().decode(NodeInput.self, from: Data(#"{"child":{"child":null},"parent":null}"#.utf8))
+            fatalError("missing recursive parent accepted")
+        } catch DecodingError.keyNotFound(let key, let context) {
+            precondition(key.stringValue == "parent" && context.codingPath.map { $0.stringValue } == ["child"])
+        }
         print("recursive responses passed")
         """#
 

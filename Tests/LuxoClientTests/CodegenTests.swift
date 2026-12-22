@@ -128,6 +128,198 @@ final class CodegenTests: XCTestCase {
             ])
         }
 
+        func testStructuredInputPreservesDefaultsAcrossRequestEncoders() throws {
+            let raw = #"""
+                {"models":{},"enums":{"FixtureState":{"name":"FixtureState","values":["OPEN","CLOSED"]}},"types":{
+                "Input":{"name":"Input","usage":"inputOutput","fields":[
+                {"id":1,"name":"encoder","type":"Int","nullable":true},{"id":2,"name":"value","type":"Int","hasDefault":true},
+                {"id":3,"name":"states","type":"Enum","typeName":"FixtureState","nullable":true,"isList":true,"hasDefault":true},
+                {"id":4,"name":"kind","type":"Enum","typeName":"FixtureState","hasDefault":true},
+                {"id":5,"name":"count","type":"Int","nullable":true,"hasDefault":true}]},
+                "Batch":{"name":"Batch","usage":"input","fields":[{"id":1,"name":"items","type":"Model","typeName":"Input","isList":true},
+                {"id":2,"name":"arena","type":"String"},{"id":3,"name":"presentValue","type":"String","hasDefault":true}]}},
+                "apis":{"echo":{"id":1,"name":"echo","module":"fixture","returnType":"Input",
+                "params":[{"id":1,"name":"input","type":"Model","typeName":"Input"}]},"batch":{"id":2,"name":"batch",
+                "module":"fixture","returnType":"Boolean","params":[{"id":1,"name":"input","type":"Model","typeName":"Batch"}]}}}
+                """#
+            let schema = try JSONDecoder().decode(LuxoSchema.self, from: Data(raw.utf8))
+            let generator = try makeCodegen()
+            let client =
+                generator.generateClient(schema) + """
+
+                    @testable import LuxoClient
+                    extension LuxoGeneratedClient {
+                        static func echoWire(_ input: InputInput) throws -> (JSONValue, Data) {
+                            let request = _echoRequest(values: .init(input: input, select: nil, selectionPlan: nil))
+                            var encoder = Encoder()
+                            try request.writeParameters(to: &encoder)
+                            let json = try LuxoValue.object(request.toJSONParameters()).jsonData()
+                            return (try JSONValue.parse(json), encoder.data)
+                        }
+                    }
+                    """
+            try runNullableJSONConsumer([
+                "Models.swift": generator.generateModels(schema), "Decoders.swift": generator.generateDecoders(schema),
+                "Schema.swift": generator.generateSchema(schema), "Client.swift": client,
+                "Main.swift": structuredDefaultInputAssertions,
+            ])
+        }
+
+        private var structuredDefaultInputAssertions: String {
+            #"""
+            import Foundation
+            @testable import LuxoClient
+
+            @main struct Main {
+                static func main() throws {
+                    let cases: [(LuxoOptional<Int>, String, [UInt8])] = [
+                        (.absent, #"{"encoder":null}"#, []),
+                        (.present(nil), #"{"encoder":null,"count":null}"#, [5, 0]),
+                        (.present(0), #"{"encoder":null,"count":0}"#, [5, 1, 0]),
+                    ]
+                    for (count, json, tail) in cases {
+                        let input = InputInput(encoder: nil, count: count)
+                        let bytes = Data(json.utf8)
+                        let expectedJSON = try JSONValue.parse(bytes)
+                        let expectedRow = Data([0, 1, 0] + tail + [0])
+                        let decoded = try JSONDecoder().decode(InputInput.self, from: bytes)
+                        for value in [input, decoded] {
+                            let raw = try JSONEncoder().encode(value)
+                            let encoded = try JSONValue.parse(raw)
+                            precondition(encoded == expectedJSON)
+                            let request = try LuxoGeneratedClient.echoWire(value)
+                            precondition(request.0 == .object(["input": expectedJSON]))
+                            var expected = Encoder(); expected.writeVarint(1); expected.writeBytes(expectedRow)
+                            precondition(request.1 == expected.data)
+                        }
+                    }
+                    let values = InputInput(encoder: 0, value: 0, states: .present([.open]), kind: .closed)
+                    let empty = InputInput(encoder: nil, states: .present(nil))
+                    let batch = Batch(items: [values, empty], arena: "a", presentValue: "b")
+                    let projected = try JSONValue.parse(batch.luxoJSONValue().jsonData())
+                    let expected = try JSONValue.parse(Data(#"{"items":[{"encoder":0,"value":0,"states":["OPEN"],"kind":"CLOSED"},{"encoder":null,"states":null}],"arena":"a","presentValue":"b"}"#.utf8))
+                    precondition(projected == expected)
+                    var nested = Encoder()
+                    try batch.writeLuxo(to: &nested)
+                    let expectedBinary = try expectedBatch()
+                    precondition(nested.data == expectedBinary)
+                    precondition((try? JSONDecoder().decode(InputInput.self, from: Data("{}".utf8))) == nil)
+                    precondition((try? JSONDecoder().decode(InputInput.self, from: Data(#"{"encoder":null,"value":null}"#.utf8))) == nil)
+                    let output = try JSONDecoder().decode(Input.self, from: Data(#"{"count":null}"#.utf8))
+                    guard case .unselected = output.value, case .value(nil) = output.count else { fatalError() }
+                }
+
+                static func expectedBatch() throws -> Data {
+                    var expected = Encoder()
+                    expected.writeVarint(2); expected.writeVarint(1); try expected.writeArrayHeader(2)
+                    expected.writeVarint(6)
+                    expected.writeVarint(1); expected.writeBool(true); expected.writeSvarint(0)
+                    expected.writeVarint(2); expected.writeSvarint(0)
+                    expected.writeVarint(3); expected.writeBool(true); try expected.writeArrayHeader(1)
+                    expected.writeString("OPEN")
+                    expected.writeVarint(4); expected.writeString("CLOSED"); expected.writeEnd()
+                    expected.writeVarint(0)
+                    expected.writeVarint(1); expected.writeBool(false)
+                    expected.writeVarint(3); expected.writeBool(false); expected.writeEnd()
+                    expected.writeVarint(2); expected.writeString("a")
+                    expected.writeVarint(3); expected.writeString("b")
+                    expected.writeEnd()
+                    return expected.data
+                }
+            }
+            """#
+        }
+
+        func testModelsKeepNullableInputOmissionWhileTypesAndSealedRequirePresence() throws {
+            let raw = #"""
+                {"models":{"Row":{"name":"Row","usage":"input","fields":[
+                {"id":1,"name":"number","type":"Int"},{"id":2,"name":"note","type":"String","nullable":true},
+                {"id":3,"name":"patch","type":"String","nullable":true,"hasDefault":true},
+                {"id":4,"name":"document","type":"JSON","nullable":true}]},
+                "LegacyRow":{"name":"LegacyRow","usage":"input","fields":[
+                {"id":1,"name":"number","type":"Int"},{"id":2,"name":"note","type":"String","nullable":true}]}},
+                "types":{"Payload":{"name":"Payload","usage":"input","fields":[
+                {"id":1,"name":"number","type":"Int"},{"id":2,"name":"note","type":"String","nullable":true}]}},
+                "sealeds":{"Outcome":{"name":"Outcome","usage":"input","variants":[{"id":1,"name":"Ready","fields":[
+                {"id":1,"name":"number","type":"Int"},{"id":2,"name":"note","type":"String","nullable":true}]}]}},
+                "apis":{}}
+                """#
+            let schema = try JSONDecoder().decode(LuxoSchema.self, from: Data(raw.utf8))
+            let generator = try makeCodegen()
+            try runNullableJSONConsumer([
+                "Models.swift": generator.generateModels(schema), "Schema.swift": generator.generateSchema(schema),
+                "Main.swift": modelPresenceAssertions,
+            ])
+        }
+
+        private var modelPresenceAssertions: String {
+            #"""
+            import Foundation
+            @testable import LuxoClient
+
+            @main struct Main {
+                static func main() throws {
+                    let decoder = JSONDecoder()
+                    let absent = Data(#"{"number":7}"#.utf8)
+                    let explicitNull = Data(#"{"number":7,"note":null}"#.utf8)
+                    let legacy = try decoder.decode(LegacyRow.self, from: explicitNull)
+                    try checkModel(LegacyRow(number: 7), json: absent, bytes: [0, 1, 14, 0])
+                    try checkModel(legacy, json: absent, bytes: [0, 1, 14, 0])
+                    try checkModel(Row(number: 7, note: nil, patch: .absent), json: absent, bytes: [0, 1, 14, 0])
+                    let samples: [(Row, Data, [UInt8])] = [
+                        (Row(number: 7), absent, [0, 1, 14, 0]),
+                        (Row(number: 7, patch: .present(nil)), Data(#"{"number":7,"patch":null}"#.utf8),
+                         [0, 1, 14, 3, 0, 0]),
+                        (Row(number: 7, note: "a", patch: .present("x")),
+                         Data(#"{"number":7,"note":"a","patch":"x"}"#.utf8),
+                         [2, 1, 14, 2, 1, 1, 97, 3, 1, 1, 120, 0]),
+                    ]
+                    for (value, json, bytes) in samples {
+                        try checkModel(value, json: json, bytes: bytes)
+                        let decoded = try decoder.decode(Row.self, from: json)
+                        try checkModel(decoded, json: json, bytes: bytes)
+                    }
+                    try checkModel(Row(number: 7, document: .null),
+                                   json: Data(#"{"number":7,"document":null}"#.utf8), bytes: [0, 1, 14, 4, 0, 0])
+
+                    precondition((try? decoder.decode(Payload.self, from: absent)) == nil)
+                    let payload = try decoder.decode(Payload.self, from: explicitNull)
+                    let typeJSON = try JSONValue.parse(JSONEncoder().encode(payload))
+                    let typeProjection = try payload.luxoJSONValue()
+                    let typeBinary = try binary(payload)
+                    precondition(typeJSON == .object(["number": .integer(7), "note": .null]))
+                    precondition(typeProjection == .object(["number": .int(7), "note": .null]))
+                    precondition(typeBinary == Data([0, 1, 14, 2, 0, 0]))
+
+                    let sealedMissing = Data(#"{"Ready":{"number":7}}"#.utf8)
+                    let sealedNull = Data(#"{"Ready":{"number":7,"note":null}}"#.utf8)
+                    precondition((try? decoder.decode(Outcome.self, from: sealedMissing)) == nil)
+                    let outcome = try decoder.decode(Outcome.self, from: sealedNull)
+                    let sealedBinary = try binary(outcome)
+                    let sealedJSON = try JSONValue.parse(JSONEncoder().encode(outcome))
+                    let expected = try JSONValue.parse(sealedNull)
+                    precondition(sealedJSON == expected)
+                    precondition(sealedBinary == Data([1, 6, 0, 1, 14, 2, 0, 0]))
+                }
+
+                static func checkModel(_ value: any LuxoBinaryEncodable, json: Data, bytes: [UInt8]) throws {
+                    let expected = try JSONValue.parse(json)
+                    let codable = try JSONValue.parse(JSONEncoder().encode(value))
+                    let projection = try JSONValue.parse(value.luxoJSONValue().jsonData())
+                    let encoded = try binary(value)
+                    precondition(codable == expected && projection == expected)
+                    precondition(encoded == Data(bytes))
+                }
+
+                static func binary(_ value: any LuxoBinaryEncodable) throws -> Data {
+                    var encoder = Encoder()
+                    try value.writeLuxo(to: &encoder)
+                    return encoder.data
+                }
+            }
+            """#
+        }
+
         private func runNullableJSONConsumer(_ sources: [String: String]) throws {
             let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".tmp")
             let directory = root.appendingPathComponent("nullable-json-\(UUID().uuidString)")

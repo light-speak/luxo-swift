@@ -59,7 +59,7 @@ final class TypesTests: XCTestCase {
                 }
             ),
             (
-                ["nullable", "isList", "relation"],
+                ["nullable", "isList", "relation", "hasDefault"],
                 {
                     _ = try JSONDecoder().decode(LuxoField.self, from: $0)
                 }

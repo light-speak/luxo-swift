@@ -625,15 +625,31 @@ are unchanged. Invalid list payloads do not reach stream success callbacks.
 Generated parameters construct `LuxoValue` directly for supported scalar types,
 enums and lists. Input DTOs implement `luxoJSONValue()` with typed fields and
 defer nested inputs without round-tripping through JSONEncoder/JSONSerialization.
-Optional DTO fields remain omitted when nil; API patch arguments still distinguish
-absent, explicit null and a value. Schema Float parameters reject NaN and infinity.
+Schema Float parameters reject NaN and infinity.
 Existing custom `LuxoBinaryEncodable` conformers retain their Encodable-based
-default projection; re-generate inputs to use the direct path.
+default projection. Regenerate inputs to use the direct path.
 
 生成参数按已知标量、枚举和列表类型直接构造 `LuxoValue`，输入 DTO 生成强类型
-`luxoJSONValue()`，不再先编码 JSON 再解析。可空 DTO 字段为 nil 时仍省略，API patch
-参数仍区分未传、显式 null 和值；Float 参数继续拒绝 NaN 和无穷大。已有自定义
+`luxoJSONValue()`，不再先编码 JSON 再解析。Float 参数继续拒绝 NaN 和无穷大。已有自定义
 `LuxoBinaryEncodable` 保留基于 Encodable 的默认转换，重新生成输入类型即可使用直接路径。
+
+### Omitting a field or sending null / 省略字段和显式传空
+
+Use the matching core and SDK checkouts and regenerate from the new schema.
+In a `type` or sealed payload, `encoder: Int?` accepts `nil` but the argument is
+required. With `count: Int? = 9`, JSON and Binary preserve these three cases.
+
+请用配套的核心和 SDK 源码，从新 Schema 重新生成客户端。在 `type` 或 sealed 输入中，
+`encoder: Int?` 必须传参，可以传 `nil`。`count: Int? = 9` 在 JSON 和 Binary 下的行为相同。
+
+| Swift input / Swift 输入 | Server receives / 服务端得到的 count |
+| --- | --- |
+| `DefaultProbeInput(encoder: nil)` | `9` |
+| `DefaultProbeInput(encoder: nil, count: .present(nil))` | `null` |
+| `DefaultProbeInput(encoder: nil, count: .present(0))` | `0` |
+
+For model inputs, a nullable field without `hasDefault` still omits `nil`.
+模型输入中未标记 `hasDefault` 的可空字段传 `nil` 时仍会省略。
 
 ## DateTime precision
 
