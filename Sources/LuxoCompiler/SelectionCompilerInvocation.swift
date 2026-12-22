@@ -19,14 +19,16 @@ struct SelectionCompilerInvocation {
         var module = defaultModule
         var position = 0
         let semanticPairs: Set<String> = [
-            "-I", "-F", "-sdk", "-target", "-swift-version", "-D", "-Xcc",
+            "-I", "-Isystem", "-F", "-sdk", "-target", "-swift-version", "-D", "-Xcc",
             "-module-cache-path", "-plugin-path", "-package-name", "-entry-point-function-name", "-resource-dir",
             "-enable-experimental-feature", "-enable-upcoming-feature",
         ]
-        let outputPairs: Set<String> = ["-o", "-L", "-l", "-Xlinker", "-emit-module-path", "-num-threads"]
+        let outputPairs: Set<String> = [
+            "-o", "-L", "-l", "-Xlinker", "-emit-module-path", "-emit-objc-header-path", "-num-threads",
+        ]
         let flags: Set<String> = [
-            "-O", "-Onone", "-Osize", "-g", "-emit-executable", "-emit-library", "-emit-module",
-            "-whole-module-optimization",
+            "-O", "-Onone", "-Osize", "-g", "-v", "-emit-executable", "-emit-library", "-emit-module",
+            "-whole-module-optimization", "-emit-objc-header",
         ]
         while position < arguments.count {
             let argument = arguments[position]
@@ -35,7 +37,8 @@ struct SelectionCompilerInvocation {
                 let value = arguments[position + 1]
                 if semanticPairs.contains(argument) { semantic += [argument, value] }
                 if [
-                    "-I", "-F", "-sdk", "-target", "-swift-version", "-Xcc", "-module-cache-path", "-plugin-path",
+                    "-I", "-Isystem", "-F", "-sdk", "-target", "-swift-version", "-Xcc", "-module-cache-path",
+                    "-plugin-path",
                     "-resource-dir",
                 ].contains(argument) {
                     graph += [argument, value]

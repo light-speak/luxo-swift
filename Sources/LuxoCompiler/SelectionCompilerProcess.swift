@@ -5,7 +5,7 @@ struct SelectionCompilerProcess {
     let workspace: URL
     let scratch: URL
 
-    func run(_ tool: String, _ arguments: [String]) throws -> Data {
+    func run(_ tool: String, _ arguments: [String], forwardDiagnostics: Bool = true) throws -> Data {
         let output = scratch.appendingPathComponent("output-\(UUID().uuidString)")
         let errors = scratch.appendingPathComponent("errors-\(UUID().uuidString)")
         let fm = FileManager.default
@@ -34,8 +34,10 @@ struct SelectionCompilerProcess {
                 try String(contentsOf: errors, encoding: .utf8) + "\n" + String(contentsOf: output, encoding: .utf8)
             throw Failure.failed(tool, process.terminationStatus, diagnostic)
         }
-        let diagnostics = try Data(contentsOf: errors)
-        if !diagnostics.isEmpty { FileHandle.standardError.write(diagnostics) }
+        if forwardDiagnostics {
+            let diagnostics = try Data(contentsOf: errors)
+            if !diagnostics.isEmpty { FileHandle.standardError.write(diagnostics) }
+        }
         return try Data(contentsOf: output)
     }
 }

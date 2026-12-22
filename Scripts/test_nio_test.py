@@ -91,6 +91,35 @@ class HarnessBuildTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 self.run_harness(output=output)
 
+    def test_swift_build_sums_bundles_and_ignores_empty_filtered_suites(self):
+        def bundle(name, count):
+            return (f"Test Suite '{name}.xctest' passed at 12:00.\n"
+                    f"\t Executed {count} tests, with 0 failures (0 unexpected)\n"
+                    f"Test Suite 'All tests' passed at 12:00.\n"
+                    f"\t Executed {count} tests, with 0 failures (0 unexpected)\n")
+
+        live = "\n".join(f"Test Case '-[LuxoClientTests.{name}]' passed" for name in HARNESS.FULL_FIXTURE_TESTS)
+        nio = bundle("LuxoNIOTests", 39)
+        client = bundle("LuxoClientTests", 620)
+        compiler = bundle("LuxoCompilerTests", 62)
+        self.assertEqual(HARNESS.test_count(nio + bundle("LuxoClientTests", 0), False), 39)
+        self.assertEqual(HARNESS.test_count(nio + compiler + client + live, True), 721)
+        self.assertEqual(HARNESS.test_count(bundle("LuxoClientPackageTests", 721) + live, True), 721)
+        for incomplete in [client + nio, client + compiler, compiler + nio, client + compiler + nio + nio]:
+            with self.assertRaises(RuntimeError):
+                HARNESS.test_count(incomplete + live, True)
+
+    def test_host_sdk_is_shared_with_the_nested_compilers(self):
+        with patch.object(HARNESS.sys, "platform", "darwin"), patch.object(
+                HARNESS.subprocess, "check_output", return_value="/Selected Xcode/MacOSX.sdk\n") as sdk:
+            environment = HARNESS.host_environment({"PATH": "/usr/bin"})
+            sdk.assert_called_once_with(
+                ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True, timeout=30, env={"PATH": "/usr/bin"})
+            self.assertEqual(environment["SDKROOT"], "/Selected Xcode/MacOSX.sdk")
+            self.assertEqual(environment["PATH"], "/usr/bin")
+        with patch.object(HARNESS.sys, "platform", "linux"):
+            self.assertEqual(HARNESS.host_environment({"PATH": "/usr/bin"}), {"PATH": "/usr/bin"})
+
     def test_full_suite_rejects_missing_live_case_even_with_zero_skips(self):
         named = sorted(HARNESS.FULL_FIXTURE_TESTS)
         passed = "\n".join(f"Test Case '-[LuxoClientTests.{name}]' passed" for name in named[:-1])

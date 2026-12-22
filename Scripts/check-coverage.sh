@@ -4,23 +4,43 @@ set -euo pipefail
 
 minimum="${1:-90.0}"
 output="${2:-coverage.lcov}"
-profile="$(find .build -path '*/debug/codecov/default.profdata' -print -quit)"
-binary=""
-if [[ -n "${profile}" ]]; then
-  for candidate in "${profile%/codecov/*}"/*.xctest/Contents/MacOS/*PackageTests; do
-    if [[ -f "${candidate}" && -x "${candidate}" ]]; then
-      binary="${candidate}"
+profile=""
+while IFS= read -r candidate; do
+  if [[ -n "$profile" ]]; then
+    echo "::error::Multiple Swift coverage profiles found. Use one build system per coverage run."
+    exit 1
+  fi
+  profile="$candidate"
+done < <(find .build -type f \( -path '*/debug/codecov/default.profdata' -o \
+  -path '.build/out/Products/Debug/codecov/default.profdata' \))
+
+products="${profile%/codecov/*}"
+objects=()
+if [[ "$products" == .build/out/Products/Debug ]]; then
+  for target in LuxoClientTests LuxoCompilerTests LuxoNIOTests; do
+    binary="$products/$target.xctest/Contents/MacOS/$target"
+    if [[ ! -f "$binary" || ! -x "$binary" ]]; then
+      echo "::error::Swift test binary was not found: $binary"
+      exit 1
+    fi
+    if [[ "${#objects[@]}" -gt 0 ]]; then objects+=(-object); fi
+    objects+=("$binary")
+  done
+elif [[ -n "$profile" ]]; then
+  for candidate in "$products"/*.xctest/Contents/MacOS/*PackageTests; do
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      objects+=("$candidate")
       break
     fi
   done
 fi
 
-if [[ -z "${profile}" || -z "${binary}" ]]; then
+if [[ "${#objects[@]}" -eq 0 ]]; then
   echo "::error::Swift coverage profile or test binary was not found"
   exit 1
 fi
 
-report="$(xcrun llvm-cov report "${binary}" \
+report="$(xcrun llvm-cov report "${objects[@]}" \
   -instr-profile="${profile}" \
   -ignore-filename-regex='(.build|Tests)/' \
   Sources/LuxoClient Sources/LuxoCompiler Sources/LuxoNIO)"
@@ -38,7 +58,7 @@ if ! awk -v actual="${coverage}" -v required="${minimum}" \
   exit 1
 fi
 
-xcrun llvm-cov export "${binary}" \
+xcrun llvm-cov export "${objects[@]}" \
   -instr-profile="${profile}" \
   -format=lcov \
   -ignore-filename-regex='(.build|Tests)/' \

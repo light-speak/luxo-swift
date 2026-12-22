@@ -6,14 +6,7 @@ enum SelectionXcodeInvocation {
 
     static func extract(_ log: String, module: String, target: String, workspace: URL) throws -> [String] {
         var matches: [[String]] = []
-        for line in log.split(separator: "\n") {
-            let text = line.trimmingCharacters(in: .whitespaces)
-            let prefix = "builtin-SwiftDriver -- "
-            guard text.hasPrefix(prefix) else { continue }
-            let command = try words(String(text.dropFirst(prefix.count)))
-            guard let tool = command.first, URL(fileURLWithPath: tool).lastPathComponent == "swiftc" else {
-                throw Failure.unsupported(text)
-            }
+        for command in try drivers(log) {
             let args = Array(command.dropFirst())
             guard value("-module-name", in: args) == module, value("-target", in: args) == target else { continue }
             matches.append(try analysis(args, workspace: workspace))
@@ -22,7 +15,20 @@ enum SelectionXcodeInvocation {
         return matches[0]
     }
 
-    private static func value(_ flag: String, in arguments: [String]) -> String? {
+    static func drivers(_ log: String) throws -> [[String]] {
+        let prefix = "builtin-SwiftDriver -- "
+        return try log.split(separator: "\n").compactMap { line in
+            let text = line.drop(while: \.isWhitespace)
+            guard text.hasPrefix(prefix) else { return nil }
+            let command = try words(String(text.dropFirst(prefix.count)))
+            guard let tool = command.first, URL(fileURLWithPath: tool).lastPathComponent == "swiftc" else {
+                throw Failure.unsupported(String(text))
+            }
+            return command
+        }
+    }
+
+    static func value(_ flag: String, in arguments: [String]) -> String? {
         let positions = arguments.indices.filter { arguments[$0] == flag }
         guard positions.count == 1, let index = positions.first, index + 1 < arguments.count else { return nil }
         return arguments[index + 1]
@@ -54,7 +60,7 @@ enum SelectionXcodeInvocation {
         return result
     }
 
-    static func analysis(_ arguments: [String], workspace: URL) throws -> [String] {
+    static func analysis(_ arguments: [String], workspace: URL, workingDirectory: URL? = nil) throws -> [String] {
         var result: [String] = []
         var index = 0
         while index < arguments.count {
@@ -71,7 +77,7 @@ enum SelectionXcodeInvocation {
                 guard index + 1 < arguments.count else { throw Failure.missingValue(argument) }
                 guard
                     URL(fileURLWithPath: arguments[index + 1]).standardizedFileURL.path
-                        == workspace.standardizedFileURL.path
+                        == (workingDirectory ?? workspace).standardizedFileURL.path
                 else { throw Failure.unsupported(argument) }
                 index += 1
             } else if ignoredFlags.contains(argument) || (argument.hasPrefix("-j") && Int(argument.dropFirst(2)) != nil)
@@ -113,14 +119,15 @@ enum SelectionXcodeInvocation {
     }
 
     private static let retainedPairs: Set<String> = [
-        "-module-name", "-target", "-sdk", "-swift-version", "-I", "-F", "-D", "-Xcc",
+        "-module-name", "-target", "-sdk", "-swift-version", "-I", "-Isystem", "-F", "-D", "-Xcc",
+        "-plugin-path", "-package-name",
         "-module-cache-path", "-resource-dir", "-enable-experimental-feature", "-enable-upcoming-feature",
     ]
     private static let retainedFlags: Set<String> = ["-parse-as-library", "-enable-testing"]
     private static let ignoredPairs: Set<String> = [
         "-output-file-map", "-index-store-path", "-emit-module-path", "-emit-objc-header-path",
         "-clang-scanner-module-cache-path", "-sdk-module-cache-path", "-clang-build-session-file",
-        "-num-threads",
+        "-num-threads", "-dependency-scan-serialize-diagnostics-path", "-const-gather-protocols-list",
     ]
     private static let ignoredFlags: Set<String> = [
         "-Onone", "-O", "-Osize", "-g", "-c", "-enable-batch-mode", "-incremental",
@@ -128,5 +135,6 @@ enum SelectionXcodeInvocation {
         "-serialize-diagnostics", "-emit-dependencies", "-emit-module", "-validate-clang-modules-once",
         "-emit-const-values", "-emit-objc-header", "-experimental-emit-module-separately", "-disable-cmo",
         "-whole-module-optimization",
+        "-no-emit-module-separately-wmo",
     ]
 }

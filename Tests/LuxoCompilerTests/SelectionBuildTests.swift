@@ -125,7 +125,7 @@ final class SelectionBuildTests: XCTestCase {
             try verifyAutomaticXcodeArguments(directory: directory, manifest: manifest, process: process)
             let product = directory.appendingPathComponent(".tmp/exported/Probe.app")
             let builtOutput = try process.run(
-                root.appendingPathComponent(".build/debug/LuxoAnalyze").path,
+                CompilerTestProducts.analyzer.path,
                 [
                     "xcode-build", "--workspace", directory.path, "--manifest", manifest.path,
                     "--project", directory.appendingPathComponent("Probe.xcodeproj").path,
@@ -258,10 +258,8 @@ final class SelectionBuildTests: XCTestCase {
             ])
         let logFile = directory.appendingPathComponent(".tmp/xcode.log")
         try log.write(to: logFile)
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
         let prepared = try process.run(
-            root.appendingPathComponent(".build/debug/LuxoAnalyze").path,
+            CompilerTestProducts.analyzer.path,
             [
                 "prepare-xcode", "--workspace", directory.path, "--manifest", manifest.path,
                 "--scratch", directory.appendingPathComponent(".tmp/automatic").path,

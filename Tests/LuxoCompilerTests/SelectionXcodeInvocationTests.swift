@@ -3,6 +3,27 @@ import XCTest
 @testable import LuxoCompiler
 
 final class SelectionXcodeInvocationTests: XCTestCase {
+    func testSwiftBuildPreservesImportsAndPackageVisibility() throws {
+        let workspace = URL(fileURLWithPath: "/workspace")
+        let flags = [
+            "-module-name", "App", "-plugin-path", "/tool/plugins", "-Isystem", "/system",
+            "-package-name", "local", "-enable-experimental-feature", "DebugDescriptionMacro",
+        ]
+        let filtered = try SelectionXcodeInvocation.analysis(
+            flags + [
+                "-dependency-scan-serialize-diagnostics-path", "/tmp/deps.dia",
+                "-const-gather-protocols-list", "/tmp/protocols.json", "-no-emit-module-separately-wmo",
+                "/workspace/App.swift",
+            ], workspace: workspace)
+        XCTAssertEqual(filtered, flags + ["/workspace/App.swift"])
+        let invocation = try SelectionCompilerInvocation(
+            arguments: filtered, workspace: workspace, defaultModule: "App")
+        XCTAssertTrue(invocation.semantic.contains("-package-name"))
+        XCTAssertTrue(invocation.semantic.contains("-Isystem"))
+        XCTAssertTrue(invocation.graph.contains("-Isystem"))
+        XCTAssertFalse(invocation.graph.contains("-package-name"))
+    }
+
     func testLiteralCommandWordsPreserveQuotedPathsWithoutEvaluation() throws {
         XCTAssertEqual(
             try SelectionXcodeInvocation.words(#"swiftc -I '/a b' /c\ d.swift -D NAME "$(touch nope)""#),

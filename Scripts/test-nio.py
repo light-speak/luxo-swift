@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from live_fixtures import core_revision, full_test_environment, managed_peer, ready_line
@@ -57,6 +58,16 @@ FULL_FIXTURE_TESTS = {
 }
 
 
+def host_environment(environment):
+    if sys.platform != "darwin":
+        return environment
+    # A skip-build invocation can inherit the separate Command Line Tools SDK.
+    # Match nested swiftc calls to the SDK selected by Xcode for the host build.
+    sdk = subprocess.check_output(
+        ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True, timeout=30, env=environment).strip()
+    return dict(environment, SDKROOT=sdk)
+
+
 def run_tests(root, output, environment, args):
     options = ["--disable-sandbox", "--package-path", str(root),
                "--scratch-path", str(root / ".build"), "--disable-automatic-resolution",
@@ -80,15 +91,28 @@ def run_tests(root, output, environment, args):
 
 
 def test_count(text, full):
-    counts = re.findall(r"Executed (\d+) tests, with 0 failures", text)
-    if re.search(r"\bskipped\b", text, re.IGNORECASE) or not counts or (not full and int(counts[-1]) != 39):
+    # Swift Build runs one XCTest bundle per target, including empty bundles for filtered runs.
+    bundles = re.findall(r"^Test Suite '([^']+)\.xctest' passed .*?\n\s*Executed (\d+) tests?, with 0 failures",
+                         text, re.MULTILINE)
+    if bundles:
+        counts = {name: int(value) for name, value in bundles}
+        if len(counts) != len(bundles):
+            raise RuntimeError("Duplicate XCTest bundle results")
+        if full and set(counts) != {"LuxoClientPackageTests"}:
+            if not all(counts.get(name) for name in ("LuxoClientTests", "LuxoCompilerTests", "LuxoNIOTests")):
+                raise RuntimeError("Incomplete XCTest bundle results")
+        count = sum(counts.values())
+    else:
+        totals = re.findall(r"Executed (\d+) tests, with 0 failures", text)
+        count = int(totals[-1]) if totals else 0
+    if re.search(r"\bskipped\b|\.xctest' failed", text, re.IGNORECASE) or not count or (not full and count != 39):
         raise RuntimeError("Expected all selected tests with zero failures and skips")
     if full:
         passed = set(re.findall(r"Test Case '-\[LuxoClientTests\.([^\]]+)\]' passed", text))
         missing = FULL_FIXTURE_TESTS - passed
         if missing:
             raise RuntimeError("Missing live suite results: " + ", ".join(sorted(missing)))
-    return int(counts[-1])
+    return count
 
 
 def failure_excerpt(text):
@@ -126,7 +150,7 @@ def main():
         build_fixture(root, output, credentials)
         with managed_peer(output / "server", output / "server.log", credentials / "server.crt",
                           credentials / "server.key") as server:
-            environment = fixture_environment(server, credentials)
+            environment = host_environment(fixture_environment(server, credentials))
             if args.all:
                 core = args.core.resolve()
                 result["core_fixture_revision"] = core_revision(core, args.core_revision)

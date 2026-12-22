@@ -99,8 +99,7 @@ final class EncoderTypeBoundaryTests: XCTestCase {
                 try? manager.removeItem(at: scratch)
             }
         }
-        let modules = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-            .appendingPathComponent("Modules")
+        let modules = CompilerTestProducts.modules
         XCTAssertTrue(manager.fileExists(atPath: modules.appendingPathComponent("LuxoClient.swiftmodule").path))
         let process = SelectionCompilerProcess(workspace: root, scratch: scratch)
         try body(process, modules, Source(file: scratch.appendingPathComponent("Boundary.swift")))
