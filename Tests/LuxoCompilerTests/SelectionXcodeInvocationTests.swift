@@ -3,6 +3,20 @@ import XCTest
 @testable import LuxoCompiler
 
 final class SelectionXcodeInvocationTests: XCTestCase {
+    func testProtocolGatheringPreservesTheFollowingSourceAndCompilerFlags() throws {
+        let workspace = URL(fileURLWithPath: "/workspace")
+        let gather = ["-Xfrontend", "-const-gather-protocols-file"]
+        let inputs = ["-D", "FEATURE", "/workspace/App.swift"]
+        let arguments = gather + ["-Xfrontend", "/workspace/Build Files/protocols.json"] + inputs
+        XCTAssertEqual(try SelectionXcodeInvocation.analysis(arguments, workspace: workspace), inputs)
+        for invalid in [
+            ["-Xfrontend"], gather, gather + ["-Xfrontend"], gather + inputs,
+            ["-Xfrontend", "-unknown"] + inputs,
+        ] {
+            XCTAssertThrowsError(try SelectionXcodeInvocation.analysis(invalid, workspace: workspace), "\(invalid)")
+        }
+    }
+
     func testSwiftBuildPreservesImportsAndPackageVisibility() throws {
         let workspace = URL(fileURLWithPath: "/workspace")
         let flags = [

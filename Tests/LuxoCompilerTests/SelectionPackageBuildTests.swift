@@ -6,6 +6,52 @@ final class SelectionPackageBuildTests: XCTestCase {
     private let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent()
 
+    func testInvalidProductOrConfigurationFailsBeforeCreatingBuildFiles() {
+        let directory = root.appendingPathComponent(".tmp/invalid-package-\(UUID().uuidString)")
+        let manifest = directory.appendingPathComponent("LuxoSelection.json")
+        let output = directory.appendingPathComponent("out")
+        for (product, configuration) in [("", "debug"), ("../App", "debug"), ("--help", "release"), ("App", "other")] {
+            XCTAssertThrowsError(
+                try SelectionPackageBuild.run(
+                    workspace: directory, manifest: manifest, product: product, output: output,
+                    configuration: configuration)
+            ) { error in
+                guard case SelectionPackageBuild.Failure.invalidProduct = error else {
+                    return XCTFail(String(describing: error))
+                }
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    func testBuildsRejectRedirectedScratchBeforeInvokingTheCompiler() throws {
+        let directory = root.appendingPathComponent(".tmp/redirected-scratch-\(UUID().uuidString)")
+        let destination = directory.appendingPathComponent("other")
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: directory) }
+        try fm.createSymbolicLink(at: directory.appendingPathComponent(".tmp"), withDestinationURL: destination)
+        let manifest = directory.appendingPathComponent("LuxoSelection.json")
+        try Data(#"{"version":1,"module":"App","client":"Client","apis":{},"fields":{}}"#.utf8).write(to: manifest)
+        XCTAssertThrowsError(
+            try SelectionBuild.run(workspace: directory, manifest: manifest, arguments: [], compiler: "missing-swiftc")
+        ) { error in
+            guard case SelectionBuild.Failure.invalidToolchain = error else {
+                return XCTFail(String(describing: error))
+            }
+        }
+        XCTAssertThrowsError(
+            try SelectionPackageBuild.run(
+                workspace: directory, manifest: manifest, product: "App",
+                output: directory.appendingPathComponent("out"))
+        ) { error in
+            guard case SelectionPackageBuild.Failure.unsafeScratch = error else {
+                return XCTFail(String(describing: error))
+            }
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: destination.path), [])
+    }
+
     func testPreflightOnlyAcceptsVerifiedCompilerBuilds() throws {
         let directory = root.appendingPathComponent(".tmp/selection-versions-\(UUID().uuidString)")
         let fm = FileManager.default

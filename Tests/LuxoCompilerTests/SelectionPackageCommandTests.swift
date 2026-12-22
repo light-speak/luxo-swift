@@ -109,7 +109,7 @@ final class SelectionPackageCommandTests: XCTestCase {
             "executable": compiler, "moduleName": "App", "moduleOutputPath": output.path,
             "sources": [source.path], "importPath": modules.path,
             "otherArguments": options + [
-                "-v",
+                "-v", "-incremental", "-enable-batch-mode", "-serialize-diagnostics", "-j2",
                 "-emit-objc-header", "-emit-objc-header-path", workspace.appendingPathComponent("App-Swift.h").path,
                 "-vfsoverlay", scratch.appendingPathComponent("analysis.json").path,
             ],
