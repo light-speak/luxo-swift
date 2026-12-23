@@ -3,6 +3,74 @@ import XCTest
 @testable import LuxoCompiler
 
 final class ProjectionInferenceTests: XCTestCase {
+    private func iteratorBinding(_ receiver: [String: Any]) -> [String: Any] {
+        let method: [String: Any] = [
+            "_kind": "dot_syntax_call_expr",
+            "fn": [
+                "_kind": "declref_expr", "decl": ["decl_usr": "s:Slss16IndexingIteratorVyxG0B0RtzrlE04makeB0ACyF"],
+            ],
+            "args": ["args": [["expr": receiver]]],
+        ]
+        return [
+            "_kind": "pattern_binding_decl", "implicit": true,
+            "pattern_entries": [["processed_init": ["_kind": "call_expr", "fn": method]]],
+        ]
+    }
+
+    func testLoopUsesOnlyTheTypeCheckedIteratorForItsCompiler() throws {
+        let type = "$sSay9LoopProbe3RowVGD"
+        let range = ["start": 40, "end": 42]
+        let rows = ref("rows").merging(["type": type, "range": range]) { $1 }
+        let placeholder: [String: Any] = [
+            "_kind": "opaque_value_expr", "implicit": true, "type": type, "range": range,
+        ]
+        let lowered: [String: Any] = [
+            "_kind": "brace_stmt", "implicit": true,
+            "elements": [iteratorBinding(placeholder), ["_kind": "while_stmt", "implicit": true]],
+        ]
+        func run(
+            _ loweredNode: [String: Any]?, legacy: Bool, modern: Bool, sequence: [String: Any] = [:]
+        ) throws -> [Int: [[String]]] {
+            var loop: [String: Any] = [
+                "_kind": "for_each_stmt", "parsed_sequence": sequence,
+                "pattern": ["_kind": "pattern_named", "name": ["base_name": ["name": "row"]]],
+                "body": block([field(ref("row"), "id")]),
+            ]
+            loop["desugared_loop"] = loweredNode
+            if legacy { loop["iterator_var"] = iteratorBinding(rows) }
+            var tree = root([binding("rows", call(10)), loop])
+            tree["compiler_version"] = [
+                "full": modern
+                    ? "Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)"
+                    : "Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)"
+            ]
+            return try infer(tree)
+        }
+        XCTAssertEqual(try run(nil, legacy: true, modern: false, sequence: call(123)), [10: [["id"]]])
+        XCTAssertEqual(try run(lowered, legacy: false, modern: true, sequence: rows), [10: [["id"]]])
+        XCTAssertThrowsError(try run(lowered, legacy: true, modern: true, sequence: rows))
+        XCTAssertThrowsError(try run(nil, legacy: true, modern: true))
+        XCTAssertThrowsError(try run(lowered, legacy: false, modern: false, sequence: rows))
+        for invalid in [
+            lowered.merging(["implicit": false]) { $1 },
+            lowered.merging(["elements": [iteratorBinding(placeholder)]]) { $1 },
+            lowered.merging(["elements": [iteratorBinding(placeholder), iteratorBinding(rows)]]) { $1 },
+            lowered.merging(["elements": [iteratorBinding(rows), ["_kind": "while_stmt", "implicit": true]]]) { $1 },
+        ] {
+            XCTAssertThrowsError(try run(invalid, legacy: false, modern: true, sequence: rows)) { error in
+                XCTAssertEqual(error as? ProjectionInference.Failure, .invalidAST)
+            }
+        }
+        for invalid in [
+            [:], rows.merging(["type": "$sSaySiGD"]) { $1 },
+            rows.merging(["range": ["start": 40, "end": 43]]) { $1 },
+        ] {
+            XCTAssertThrowsError(try run(lowered, legacy: false, modern: true, sequence: invalid)) { error in
+                XCTAssertEqual(error as? ProjectionInference.Failure, .invalidAST)
+            }
+        }
+    }
+
     func testTypedForInUsesTheResolvedSequence() throws {
         let directory = try typedLoopWorkspace()
         defer { try? FileManager.default.removeItem(at: directory) }

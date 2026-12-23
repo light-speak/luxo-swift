@@ -11,7 +11,16 @@ cd "${fixture}"
 
 # Mock only llvm-cov; exercise the real artifact discovery and coverage gate.
 function xcrun() {
-  [[ "$1" == llvm-cov && "$3" == .build/test/debug/Fixture.xctest/Contents/MacOS/FixturePackageTests ]] || return 9
+  [[ "$1" == llvm-cov ]] || return 9
+  if [[ -n "${swift_build:-}" ]]; then
+    local target
+    for target in LuxoClientTests LuxoCompilerTests LuxoNIOTests; do
+      [[ " $* " == *" $swift_build/$target.xctest/Contents/MacOS/$target "* ]] || return 9
+    done
+    [[ " $* " == *" -instr-profile=$swift_build/codecov/default.profdata "* ]] || return 9
+  else
+    [[ "$3" == .build/test/debug/Fixture.xctest/Contents/MacOS/FixturePackageTests ]] || return 9
+  fi
   [[ " $* " == *" Sources/LuxoNIO "* ]] || return 9
   case "$2" in
     report) printf '%s\n' 'TOTAL 1 0 100% 1 0 100% 1 0 100%' ;;
@@ -50,4 +59,28 @@ chmod u+x "${debug}"
 bash "${project}/Scripts/check-coverage.sh" 90 coverage.lcov > mixed.log 2>&1
 grep -q 'Source line coverage 100% meets 90%' mixed.log
 grep -q 'TN:coverage-script-regression' coverage.lcov
+
+export swift_build=.build/out/Products/Debug
+mkdir -p "$swift_build/codecov"
+touch "$swift_build/codecov/default.profdata"
+if bash "$project/Scripts/check-coverage.sh" 90 coverage.lcov > ambiguous.log 2>&1; then
+  echo 'Two build systems must not select a stale profile' >&2
+  exit 1
+fi
+grep -q 'Multiple Swift coverage profiles' ambiguous.log
+mv "$profile" "$profile.old"
+for target in LuxoClientTests LuxoCompilerTests LuxoNIOTests; do
+  binary="$swift_build/$target.xctest/Contents/MacOS/$target"
+  mkdir -p "$(dirname "$binary")"
+  touch "$binary"
+  chmod +x "$binary"
+done
+bash "$project/Scripts/check-coverage.sh" 90 coverage.lcov > split.log 2>&1
+grep -q 'Source line coverage 100% meets 90%' split.log
+chmod -x "$binary"
+if bash "$project/Scripts/check-coverage.sh" 90 coverage.lcov > incomplete.log 2>&1; then
+  echo 'A missing test executable must fail the Swift Build gate' >&2
+  exit 1
+fi
+grep -q 'test binary was not found' incomplete.log
 echo 'Coverage artifact selection regression passed'

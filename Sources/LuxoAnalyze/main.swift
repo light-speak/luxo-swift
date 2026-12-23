@@ -7,7 +7,7 @@ func packageOptions(_ arguments: ArraySlice<String>) throws -> [String: String] 
     let arguments = Array(arguments)
     let allowed: Set<String> = [
         "--workspace", "--manifest", "--product", "--output", "--configuration", "--description", "--scratch",
-        "--targets", "--bin",
+        "--targets", "--bin", "--build-log",
     ]
     var options: [String: String] = [:]
     var index = 0
@@ -43,15 +43,27 @@ func package(_ arguments: ArraySlice<String>, prepareOnly: Bool = false, exportO
     }
     guard let manifest = options["--manifest"] else { throw CommandFailure.usage("Missing --manifest") }
     if prepareOnly {
-        guard let description = options["--description"], let scratch = options["--scratch"] else {
-            throw CommandFailure.usage("Missing --description or --scratch")
+        guard let scratch = options["--scratch"] else { throw CommandFailure.usage("Missing --scratch") }
+        let targets = options["--targets"].map { Set($0.split(separator: ",").map(String.init)) }
+        if let log = options["--build-log"] {
+            guard options["--description"] == nil, let targets, !targets.isEmpty else {
+                throw CommandFailure.usage("Swift Build requires --targets and --build-log without --description")
+            }
+            print(
+                try SelectionPackageBuild.prepareSwiftBuild(
+                    workspace: workspace, manifest: URL(fileURLWithPath: manifest, relativeTo: workspace),
+                    buildLog: URL(fileURLWithPath: log, relativeTo: workspace),
+                    scratch: URL(fileURLWithPath: scratch, relativeTo: workspace), targets: targets
+                ).path)
+            return
         }
+        guard let description = options["--description"] else { throw CommandFailure.usage("Missing --description") }
         let overlay = try SelectionPackageBuild.prepare(
             workspace: workspace,
             manifest: URL(fileURLWithPath: manifest, relativeTo: workspace),
             description: URL(fileURLWithPath: description, relativeTo: workspace),
             scratch: URL(fileURLWithPath: scratch, relativeTo: workspace),
-            targets: options["--targets"].map { Set($0.split(separator: ",").map(String.init)) })
+            targets: targets)
         print(overlay.path)
         return
     }
@@ -181,7 +193,8 @@ do {
     }
 } catch SelectionBuild.Failure.incompatibleCompiler(let current) {
     let message = """
-        Luxo automatic field selection requires \(SelectionBuild.compilerVersion).
+        Luxo automatic field selection requires one of these compiler builds:
+        \(SelectionBuild.compilerVersions.joined(separator: "\n"))
         Detected \(current).
         Switch toolchains or use a regular build with explicit select: arguments.
 

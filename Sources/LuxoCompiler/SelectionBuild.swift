@@ -3,7 +3,15 @@ import Foundation
 /// An explicit compiler entry: analyze immutable snapshots, inject selections, then compile them.
 public enum SelectionBuild {
     public enum Failure: Error { case incompatibleCompiler(String), changedSource(String), invalidToolchain }
-    public static let compilerVersion = "Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)"
+    // Pin the entire build: Swift's type-checked AST is not a stable interchange format.
+    enum Compiler: String, CaseIterable {
+        case swift633 = "Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)"
+        case swift644 = "Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)"
+    }
+
+    /// The original supported build. Use compilerVersions for the complete list.
+    public static let compilerVersion = Compiler.swift633.rawValue
+    public static let compilerVersions = Compiler.allCases.map(\.rawValue)
 
     /// Consumes one current Xcode command for an explicitly selected module and target triple.
     public static func prepareXcodeOverlay(
@@ -56,8 +64,12 @@ public enum SelectionBuild {
     package static func checkToolchain(compiler: String) throws {
         let workspace = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).resolvingSymlinksInPath()
         try withCompilerProcess(in: workspace) { process in
-            _ = try checkedTarget(compiler: compiler, process: process)
+            try checkToolchain(compiler: compiler, process: process)
         }
+    }
+
+    static func checkToolchain(compiler: String, process: SelectionCompilerProcess) throws {
+        _ = try checkedTarget(compiler: compiler, process: process)
     }
 
     private static func withCompilerProcess(
@@ -76,29 +88,46 @@ public enum SelectionBuild {
         try body(SelectionCompilerProcess(workspace: workspace, scratch: scratch))
     }
 
-    static func checkedTarget(compiler: String, process: SelectionCompilerProcess) throws -> String {
+    private static func checkedTarget(compiler: String, process: SelectionCompilerProcess) throws -> TargetInfo {
         let info = try JSONDecoder().decode(TargetInfo.self, from: process.run(compiler, ["-print-target-info"]))
-        guard info.compilerVersion == compilerVersion else {
+        guard Compiler(rawValue: info.compilerVersion) != nil else {
             throw Failure.incompatibleCompiler(info.compilerVersion)
         }
-        return info.target.triple
+        return info
     }
 
     static func prepare(
         workspace: URL, data: Data, declaration: SelectionManifest, arguments: [String], compiler: String,
-        process: SelectionCompilerProcess, bootstrapModule: Bool = true
+        process: SelectionCompilerProcess
     ) throws -> (arguments: [String], overlay: URL) {
-        let scratch = process.scratch
+        let invocation = try invocation(arguments, module: declaration.module, process: process)
+        return try prepare(
+            workspace: workspace, data: data, declaration: declaration, invocation: invocation,
+            compiler: compiler, process: process, bootstrapModule: true)
+    }
+
+    static func invocation(_ arguments: [String], module: String, process: SelectionCompilerProcess) throws
+        -> SelectionCompilerInvocation
+    {
         var arguments = arguments
         if !arguments.contains("-sdk") {
-            let sdk = String(decoding: try process.run("/usr/bin/xcrun", ["--show-sdk-path"]), as: UTF8.self)
+            // A bare xcrun can point at the separately installed Command Line Tools SDK.
+            let options = ProcessInfo.processInfo.environment["SDKROOT"] == nil ? ["--sdk", "macosx"] : []
+            let sdk = String(decoding: try process.run("/usr/bin/xcrun", options + ["--show-sdk-path"]), as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             arguments += ["-sdk", sdk]
         }
-        let invocation = try SelectionCompilerInvocation(
-            arguments: arguments, workspace: workspace, defaultModule: declaration.module)
+        return try SelectionCompilerInvocation(
+            arguments: arguments, workspace: process.workspace, defaultModule: module)
+    }
+
+    static func prepare(
+        workspace: URL, data: Data, declaration: SelectionManifest, invocation: SelectionCompilerInvocation,
+        compiler: String, process: SelectionCompilerProcess, bootstrapModule: Bool
+    ) throws -> (arguments: [String], overlay: URL) {
+        let scratch = process.scratch
         // The actual build command can select a different compiler from the preflight.
-        let target = try checkedTarget(compiler: compiler, process: process)
+        let toolchain = try checkedTarget(compiler: compiler, process: process)
         let snapshots = try snapshot(invocation.sources, in: scratch)
         let sources = snapshots.map(\.copy.path)
         if bootstrapModule && invocation.module == declaration.module {
@@ -110,10 +139,12 @@ public enum SelectionBuild {
                 ])
         }
         let catalog = try catalog(
-            data: data, declaration: declaration, invocation: invocation, process: process, target: target
+            data: data, declaration: declaration, invocation: invocation, process: process,
+            target: toolchain.target.triple
         )
         let rewritten = try analyze(
-            snapshots, invocation: invocation, catalog: catalog, process: process, compiler: compiler)
+            snapshots, invocation: invocation, catalog: catalog, process: process, compiler: compiler,
+            compilerVersion: toolchain.compilerVersion)
         for (snapshot, source) in zip(snapshots, rewritten) {
             guard try String(contentsOf: snapshot.original, encoding: .utf8) == snapshot.source else {
                 throw Failure.changedSource(snapshot.original.path)
@@ -189,7 +220,7 @@ public enum SelectionBuild {
 
     private static func analyze(
         _ snapshots: [Snapshot], invocation: SelectionCompilerInvocation, catalog: SelectionCatalog,
-        process: SelectionCompilerProcess, compiler: String
+        process: SelectionCompilerProcess, compiler: String, compilerVersion: String
     ) throws -> [String] {
         try snapshots.map { snapshot in
             let others = snapshots.filter { $0.copy != snapshot.copy }.map(\.copy.path)

@@ -3,6 +3,41 @@ import XCTest
 @testable import LuxoCompiler
 
 final class SelectionXcodeInvocationTests: XCTestCase {
+    func testProtocolGatheringPreservesTheFollowingSourceAndCompilerFlags() throws {
+        let workspace = URL(fileURLWithPath: "/workspace")
+        let gather = ["-Xfrontend", "-const-gather-protocols-file"]
+        let inputs = ["-D", "FEATURE", "/workspace/App.swift"]
+        let arguments = gather + ["-Xfrontend", "/workspace/Build Files/protocols.json"] + inputs
+        XCTAssertEqual(try SelectionXcodeInvocation.analysis(arguments, workspace: workspace), inputs)
+        for invalid in [
+            ["-Xfrontend"], gather, gather + ["-Xfrontend"], gather + inputs,
+            ["-Xfrontend", "-unknown"] + inputs,
+        ] {
+            XCTAssertThrowsError(try SelectionXcodeInvocation.analysis(invalid, workspace: workspace), "\(invalid)")
+        }
+    }
+
+    func testSwiftBuildPreservesImportsAndPackageVisibility() throws {
+        let workspace = URL(fileURLWithPath: "/workspace")
+        let flags = [
+            "-module-name", "App", "-plugin-path", "/tool/plugins", "-Isystem", "/system",
+            "-package-name", "local", "-enable-experimental-feature", "DebugDescriptionMacro",
+        ]
+        let filtered = try SelectionXcodeInvocation.analysis(
+            flags + [
+                "-dependency-scan-serialize-diagnostics-path", "/tmp/deps.dia",
+                "-const-gather-protocols-list", "/tmp/protocols.json", "-no-emit-module-separately-wmo",
+                "/workspace/App.swift",
+            ], workspace: workspace)
+        XCTAssertEqual(filtered, flags + ["/workspace/App.swift"])
+        let invocation = try SelectionCompilerInvocation(
+            arguments: filtered, workspace: workspace, defaultModule: "App")
+        XCTAssertTrue(invocation.semantic.contains("-package-name"))
+        XCTAssertTrue(invocation.semantic.contains("-Isystem"))
+        XCTAssertTrue(invocation.graph.contains("-Isystem"))
+        XCTAssertFalse(invocation.graph.contains("-package-name"))
+    }
+
     func testLiteralCommandWordsPreserveQuotedPathsWithoutEvaluation() throws {
         XCTAssertEqual(
             try SelectionXcodeInvocation.words(#"swiftc -I '/a b' /c\ d.swift -D NAME "$(touch nope)""#),

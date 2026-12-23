@@ -92,7 +92,7 @@ private func verifyEnumModels() throws {
         let projection = try input.luxoJSONValue()
         guard case .object(let fields) = projection, fields["state"] == "FUTURE",
             fields["states"] == .array(["OPEN", "FUTURE"]),
-            fields["optional"] == optional.map({ .string($0.rawValue) })
+            fields["optional"] == (optional.map { .string($0.rawValue) } ?? .null)
         else {
             throw enumFailure("static enum projection")
         }

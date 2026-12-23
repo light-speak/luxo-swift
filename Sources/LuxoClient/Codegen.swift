@@ -427,7 +427,8 @@ public final class LuxoCodegen {
                     reference: recursive.contains(model.name),
                     schema: schema,
                     usages: usages,
-                    output: false
+                    output: false,
+                    modelInput: true
                 )
             }
         }
@@ -442,7 +443,7 @@ public final class LuxoCodegen {
         reference: Bool,
         schema: LuxoSchema,
         usages: TypeUsages,
-        output: Bool, codingKeys: String = "", closedJSONFields: [String]? = nil
+        output: Bool, modelInput: Bool = false, codingKeys: String = "", closedJSONFields: [String]? = nil
     ) -> String {
         let binaryConformance = output ? "" : ", LuxoBinaryEncodable"
         let declaration = reference ? "final class" : "struct"
@@ -452,16 +453,19 @@ public final class LuxoCodegen {
             "    public static let luxoJSONSchema = LuxoClient.LuxoJSONReadSchema.model(\"\(wireName)\", types: LUXO_SELECTION_TYPES)\n\n"
         out += codingKeys
         for field in fields {
-            let base = resolveFieldType(field, schema: schema, usages: usages, input: !output)
-            let value = field.nullable ?? false ? "\(base)?" : base
-            out += "    public let \(field.name): \(output ? "Selected<\(value)>" : value)\n"
+            let type =
+                output
+                ? "Selected<\(selectedFieldType(field, schema: schema, usages: usages))>"
+                : inputFieldType(field, schema: schema, usages: usages)
+            out += "    public let \(field.name): \(type)\n"
         }
         if !fields.isEmpty { out += "\n" }
         let parameters = fields.map { field -> String in
-            let base = resolveFieldType(field, schema: schema, usages: usages, input: !output)
-            let value = field.nullable ?? false ? "\(base)?" : base
-            if output { return "\(field.name): Selected<\(value)> = .unselected" }
-            return "\(field.name): \(value)\((field.nullable ?? false) ? " = nil" : "")"
+            if output {
+                return
+                    "\(field.name): Selected<\(selectedFieldType(field, schema: schema, usages: usages))> = .unselected"
+            }
+            return inputFieldParameter(field, schema: schema, usages: usages, modelInput: modelInput)
         }.joined(separator: ", ")
         out += "    public init(\(parameters)) {\n"
         for field in fields { out += "        self.\(field.name) = \(field.name)\n" }
@@ -471,8 +475,14 @@ public final class LuxoCodegen {
                 fields: fields, schema: schema, usages: usages, closedJSONFields: closedJSONFields)
             if closedJSONFields != nil { out += sealedOutputJSONEncoder(fields) }
         } else {
-            out += generateInputBinaryEncoder(fields: fields, schema: schema)
-            out += generateInputJSONProjection(fields: fields, schema: schema)
+            if !modelInput || fields.contains(where: { $0.hasDefault == true }) {
+                out += "\n    private enum CodingKeys: \(fields.isEmpty ? "CodingKey" : "String, CodingKey") {\n"
+                for field in fields { out += "        case \(field.name)\n" }
+                out += "    }\n"
+                out += inputFieldCodable(fields, schema: schema, usages: usages, modelInput: modelInput)
+            }
+            out += generateInputBinaryEncoder(fields: fields, schema: schema, modelInput: modelInput)
+            out += generateInputJSONProjection(fields: fields, schema: schema, modelInput: modelInput)
         }
         out += "}\n\n"
         return out
@@ -504,9 +514,15 @@ public final class LuxoCodegen {
         return out
     }
 
-    private func generateInputBinaryEncoder(fields: [LuxoField], schema: LuxoSchema) -> String {
-        let arenaTerms = fields.compactMap(arenaLengthExpression)
+    private func generateInputBinaryEncoder(fields: [LuxoField], schema: LuxoSchema, modelInput: Bool) -> String {
+        let arenaTerms = fields.compactMap { field in
+            field.hasDefault == true ? nil : arenaLengthExpression(field, reference: inputBinaryFieldReference(field))
+        }
         let arenaLength = arenaTerms.isEmpty ? "0" : arenaTerms.joined(separator: " + ")
+        let defaultedArena = visitInputFields(fields) { _, field, value in
+            guard field.hasDefault == true, let term = arenaLengthExpression(field, reference: value) else { return "" }
+            return "        arena += \(term)\n"
+        }
         var out = "\n    public func writeLuxo(to encoder: inout Encoder) throws {\n"
         out += "        try writeLuxo(to: &encoder, depth: 0)\n    }\n"
         out += "\n    fileprivate func writeLuxo(to encoder: inout Encoder, depth: Swift.Int) throws {\n"
@@ -514,36 +530,41 @@ public final class LuxoCodegen {
         out +=
             "            throw LuxoClient.LuxoError(code: 0, message: \"model nesting exceeds 64 levels\", name: \"EncodingError\")\n"
         out += "        }\n"
-        out += "        encoder.writeVarint(UInt64(\(arenaLength)))\n"
-        for field in fields {
-            out += generateInputBinaryField(field, schema: schema)
+        if defaultedArena.isEmpty {
+            out += "        encoder.writeVarint(UInt64(\(arenaLength)))\n"
+        } else {
+            out += "        var arena = \(arenaLength)\n" + defaultedArena
+            out += "        encoder.writeVarint(Swift.UInt64(arena))\n"
+        }
+        out += visitInputFields(fields, modelInput: modelInput, reference: inputBinaryFieldReference) {
+            _, field, reference in
+            generateInputBinaryField(field, reference: reference, schema: schema, modelInput: modelInput)
         }
         out += "        encoder.writeEnd()\n"
         out += "    }\n"
         return out
     }
 
-    private func generateInputJSONProjection(fields: [LuxoField], schema: LuxoSchema) -> String {
+    private func generateInputJSONProjection(fields: [LuxoField], schema: LuxoSchema, modelInput: Bool) -> String {
         var out = "\n    public func luxoJSONValue() throws -> LuxoValue {\n"
         if fields.isEmpty { return out + "        return .object([:])\n    }\n" }
         out += "        var values = Dictionary<String, LuxoValue>(minimumCapacity: \(fields.count))\n"
-        for field in fields {
-            let optional = field.nullable ?? false
+        out += visitInputFields(fields, modelInput: modelInput) { _, field, reference in
+            let optional = field.nullable == true && !modelInputOmitsNil(field, modelInput: modelInput)
             let expression = typedTransportExpression(
                 type: field.type, typeName: field.typeName, list: field.isList ?? false,
-                value: optional ? "value" : "self.\(field.name)", schema: schema)
-            let assignment = "values[\"\(field.name)\"] = \(expression.source)"
-            out +=
-                optional
-                ? "        if let value = self.\(field.name) { \(assignment) }\n"
+                value: optional ? "value" : reference, schema: schema)
+            let key = SwiftEnumCodegen.literal(field.name)
+            let assignment = "values[\(key)] = \(expression.source)"
+            return optional
+                ? "        if let value = \(reference) { \(assignment) } else { values[\(key)] = .null }\n"
                 : "        \(assignment)\n"
         }
         return out + "        return .object(values)\n    }\n"
     }
 
-    private func arenaLengthExpression(_ field: LuxoField) -> String? {
+    private func arenaLengthExpression(_ field: LuxoField, reference: String) -> String? {
         guard !(field.isList ?? false), field.type == "String" || field.type == "Enum" else { return nil }
-        let reference = inputBinaryFieldReference(field)
         let value = field.type == "Enum" ? "\(reference).rawValue" : reference
         if field.nullable ?? false {
             let mapped = field.type == "Enum" ? "$0.rawValue.utf8.count" : "$0.utf8.count"
@@ -553,19 +574,31 @@ public final class LuxoCodegen {
     }
 
     private func inputBinaryFieldReference(_ field: LuxoField) -> String {
-        field.name == "encoder" || field.name == "depth" ? "self.\(field.name)" : field.name
+        switch field.name {
+        case "encoder", "depth", "arena", "presentValue": "self.\(field.name)"
+        default: field.name
+        }
     }
 
-    private func generateInputBinaryField(_ field: LuxoField, schema: LuxoSchema) -> String {
-        let reference = inputBinaryFieldReference(field)
+    private func generateInputBinaryField(
+        _ field: LuxoField, reference: String, schema: LuxoSchema, modelInput: Bool
+    ) -> String {
         var out = "        encoder.writeVarint(UInt64(\(field.id)))\n"
         guard field.nullable ?? false else {
             return out + generateInputBinaryValue(field, value: reference, schema: schema, indent: "        ")
         }
-        let nonNull = field.type == "JSON" && field.isList != true ? ", value != .null" : ""
-        out += "        if let value = \(reference)\(nonNull) {\n"
+        let unwrapped = modelInputOmitsNil(field, modelInput: modelInput)
+        let normalizeJSON = field.type == "JSON" && field.isList != true
+        if unwrapped && !normalizeJSON {
+            return out + "        encoder.writeBool(true)\n"
+                + generateInputBinaryValue(field, value: reference, schema: schema, indent: "        ")
+        }
+        let condition =
+            unwrapped ? "\(reference) != .null" : "let value = \(reference)\(normalizeJSON ? ", value != .null" : "")"
+        let value = unwrapped ? reference : "value"
+        out += "        if \(condition) {\n"
         out += "            encoder.writeBool(true)\n"
-        out += generateInputBinaryValue(field, value: "value", schema: schema, indent: "            ")
+        out += generateInputBinaryValue(field, value: value, schema: schema, indent: "            ")
         out += "        } else {\n"
         out += "            encoder.writeBool(false)\n"
         out += "        }\n"

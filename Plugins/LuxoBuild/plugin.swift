@@ -24,9 +24,6 @@ struct LuxoBuildPlugin: CommandPlugin {
         guard !FileManager.default.fileExists(atPath: output.path) else { throw Failure.outputExists }
         let compiler = try context.tool(named: "swiftc")
         _ = try runTool(context: context, arguments: ["check-toolchain", compiler.url.path], diagnosticsOnly: true)
-        var parameters = PackageManager.BuildParameters(configuration: configuration)
-        let initial = try packageManager.build(.product(product), parameters: parameters)
-        let artifact = try executable(initial, product: product)
         let scratch = workspace.appendingPathComponent(".tmp/luxo-plugin-\(UUID().uuidString)")
         guard
             scratch.deletingLastPathComponent().resolvingSymlinksInPath().path
@@ -34,16 +31,20 @@ struct LuxoBuildPlugin: CommandPlugin {
         else {
             throw Failure.invalidArguments
         }
-        defer { try? FileManager.default.removeItem(at: scratch) }
+        let fm = FileManager.default
+        try fm.createDirectory(at: scratch.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: scratch) }
+        let input = try buildInput(product: product, configuration: configuration, scratch: scratch)
         let overlay = try runTool(
             context: context,
             arguments: [
                 "prepare-package", "--workspace", workspace.path,
-                "--manifest", manifest, "--description",
-                artifact.deletingLastPathComponent().appendingPathComponent("description.json").path,
+                "--manifest", manifest, input.flag, input.path,
                 "--scratch", scratch.path, "--targets",
                 try modules(context: context, product: product).joined(separator: ","),
             ])
+        var parameters = PackageManager.BuildParameters(configuration: configuration)
         parameters.otherSwiftcFlags = ["-vfsoverlay", overlay]
         let final = try executable(packageManager.build(.product(product), parameters: parameters), product: product)
         print(
@@ -53,6 +54,27 @@ struct LuxoBuildPlugin: CommandPlugin {
                     "export-package", "--workspace", workspace.path,
                     "--bin", final.deletingLastPathComponent().path, "--product", product, "--output", output.path,
                 ]))
+    }
+
+    private func buildInput(product: String, configuration: PackageManager.BuildConfiguration, scratch: URL) throws
+        -> (flag: String, path: String)
+    {
+        var parameters = PackageManager.BuildParameters(configuration: configuration)
+        #if compiler(>=6.4)
+            // Swift Build omits the driver command for cached targets. A fresh, empty VFS overlay
+            // binds every analysis command to this invocation without changing source semantics.
+            let analysis = scratch.appendingPathComponent("analysis.json")
+            try Data(#"{"version":0,"roots":[]}"#.utf8).write(to: analysis)
+            parameters.logging = .verbose
+            parameters.otherSwiftcFlags = ["-vfsoverlay", analysis.path]
+        #endif
+        let initial = try packageManager.build(.product(product), parameters: parameters)
+        let artifact = try executable(initial, product: product)
+        let description = artifact.deletingLastPathComponent().appendingPathComponent("description.json")
+        if FileManager.default.fileExists(atPath: description.path) { return ("--description", description.path) }
+        let log = scratch.appendingPathComponent("build.log")
+        try initial.logText.write(to: log, atomically: true, encoding: .utf8)
+        return ("--build-log", log.path)
     }
 
     private func runTool(context: PluginContext, arguments: [String], diagnosticsOnly: Bool = false) throws -> String {
@@ -87,7 +109,7 @@ struct LuxoBuildPlugin: CommandPlugin {
         var modules: Set<String> = []
         while let target = pending.popLast() {
             guard seen.insert(target.id).inserted else { continue }
-            if local.contains(target.id), let source = target as? SourceModuleTarget {
+            if local.contains(target.id), let source = target as? SwiftSourceModuleTarget {
                 modules.insert(source.moduleName)
             }
             for dependency in target.dependencies {

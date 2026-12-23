@@ -17,7 +17,7 @@ final class SelectAnalyzerBoundaryTests: XCTestCase {
             _ = try process.run(
                 "swiftc",
                 [
-                    "-typecheck", "-I", root.appendingPathComponent(".build/debug/Modules").path,
+                    "-typecheck", "-I", CompilerTestProducts.modules.path,
                     "-I",
                     root.appendingPathComponent(".build/checkouts/swift-syntax/Sources/_SwiftSyntaxCShims/include")
                         .path,

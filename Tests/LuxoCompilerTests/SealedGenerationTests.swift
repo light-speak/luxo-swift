@@ -237,7 +237,7 @@ final class SealedGenerationTests: XCTestCase {
         let process: SelectionCompilerProcess
         let sources: [String]
         let objects: [String]
-        var modules: String { SealedGenerationTests.root.appendingPathComponent(".build/debug/Modules").path }
+        var modules: String { CompilerTestProducts.modules.path }
 
         func compileAndRun() throws -> String {
             let executable = directory.appendingPathComponent("check")
@@ -287,11 +287,7 @@ final class SealedGenerationTests: XCTestCase {
         }
         try generator.generateSelectionManifest(schema, module: "App").write(
             to: directory.appendingPathComponent("LuxoSelection.json"))
-        let objects = try fm.contentsOfDirectory(
-            at: Self.root.appendingPathComponent(".build/debug/LuxoClient.build"),
-            includingPropertiesForKeys: nil
-        )
-        .filter { $0.lastPathComponent.hasSuffix(".swift.o") }.map(\.path).sorted()
+        let objects = try CompilerTestProducts.clientObjects()
         XCTAssertFalse(objects.isEmpty)
         try body(
             Fixture(

@@ -111,15 +111,17 @@ Pass these to the generated API's `filters` / `sorters` arguments. Int filters u
 | Build path | Compiler requirement |
 | --- | --- |
 | SDK runtime with explicit `select:` / SDK 运行库与显式选字段 | Swift 6.3+ (Swift 6 language mode), iOS 15+ or macOS 13+ |
-| Automatic field selection / 自动字段推断 | Exactly `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)` |
+| Automatic selection in Beta.2 and this checkout / Beta.2 与当前源码的自动推断 | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)` |
+| Additional build in this checkout / 当前源码新增支持 | `Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)` |
 
 Check `compilerVersion` in `swiftc -print-target-info` before using [automatic selection](#call-site-field-selection).
-The analyzer uses SwiftSyntax 603 and depends on the compiler's AST format. With any other build,
-use ordinary `swift build` or Xcode and pass `select:` explicitly on generated calls.
+The complete string must match. The analyzer reads the compiler's type-checked AST, which can change
+between builds. The Beta.2 pin below supports automatic selection on the 6.3.3 build only.
+On other compatible toolchains, build normally and pass `select:` explicitly.
 
-使用自动推断前，请核对 `swiftc -print-target-info` 中的 `compilerVersion`。分析器依赖特定编译器
-的 AST 格式，即使版本号同为 6.3.3，构建号也必须一致。其他兼容工具链可用常规 `swift build`
-或 Xcode 构建，在调用生成的客户端时显式传入 `select:`。
+自动推断依赖编译器的类型检查结果。请用 `swiftc -print-target-info` 核对 `compilerVersion` 全文，
+包括构建号。下方安装示例固定的 Beta.2 只支持表中 6.3.3 的自动推断。其他兼容工具链可常规构建，
+调用生成的客户端时显式传入 `select:`。
 
 ### Swift Package Manager
 
@@ -475,7 +477,7 @@ Use the `luxo-build` SwiftPM command plugin to build with automatic selection:
 ```sh
 swift package --allow-writing-to-package-directory luxo-build \
   --manifest Sources/YourApp/Luxo/LuxoSelection.json \
-  --product YourApp --output .build/luxo-publish/beta1
+  --product YourApp --output .build/luxo-publish/YourApp
 ```
 
 The output must be a new directory. Only the final executable, resource bundles,
@@ -505,6 +507,11 @@ implicit select-all fallback. The plugin checks the [exact compiler build](#inst
 before building your product, then verifies each compiler used to prepare the overlay.
 SwiftPM may first build the plugin and its analysis tool. In `1.0.0-beta.1`, the
 version check runs only during overlay preparation.
+
+On Apple Swift 6.4.4, use the same command with the default Swift Build system.
+The plugin collects a fresh set of compiler arguments for each local Swift target
+in the product, even after an ordinary cached build. Dependency sources stay outside
+the rewrite. Missing or duplicate build commands stop the build.
 
 The legacy `SelectAnalyzer.buildHints()` and `generateHintsFile()` API-wide hints are removed before beta.1. Use the call-site build integration described here; selections from separate calls must not be merged by API name.
 
@@ -618,15 +625,31 @@ are unchanged. Invalid list payloads do not reach stream success callbacks.
 Generated parameters construct `LuxoValue` directly for supported scalar types,
 enums and lists. Input DTOs implement `luxoJSONValue()` with typed fields and
 defer nested inputs without round-tripping through JSONEncoder/JSONSerialization.
-Optional DTO fields remain omitted when nil; API patch arguments still distinguish
-absent, explicit null and a value. Schema Float parameters reject NaN and infinity.
+Schema Float parameters reject NaN and infinity.
 Existing custom `LuxoBinaryEncodable` conformers retain their Encodable-based
-default projection; re-generate inputs to use the direct path.
+default projection. Regenerate inputs to use the direct path.
 
 生成参数按已知标量、枚举和列表类型直接构造 `LuxoValue`，输入 DTO 生成强类型
-`luxoJSONValue()`，不再先编码 JSON 再解析。可空 DTO 字段为 nil 时仍省略，API patch
-参数仍区分未传、显式 null 和值；Float 参数继续拒绝 NaN 和无穷大。已有自定义
+`luxoJSONValue()`，不再先编码 JSON 再解析。Float 参数继续拒绝 NaN 和无穷大。已有自定义
 `LuxoBinaryEncodable` 保留基于 Encodable 的默认转换，重新生成输入类型即可使用直接路径。
+
+### Omitting a field or sending null / 省略字段和显式传空
+
+Use the matching core and SDK checkouts and regenerate from the new schema.
+In a `type` or sealed payload, `encoder: Int?` accepts `nil` but the argument is
+required. With `count: Int? = 9`, JSON and Binary preserve these three cases.
+
+请用配套的核心和 SDK 源码，从新 Schema 重新生成客户端。在 `type` 或 sealed 输入中，
+`encoder: Int?` 必须传参，可以传 `nil`。`count: Int? = 9` 在 JSON 和 Binary 下的行为相同。
+
+| Swift input / Swift 输入 | Server receives / 服务端得到的 count |
+| --- | --- |
+| `DefaultProbeInput(encoder: nil)` | `9` |
+| `DefaultProbeInput(encoder: nil, count: .present(nil))` | `null` |
+| `DefaultProbeInput(encoder: nil, count: .present(0))` | `0` |
+
+For model inputs, a nullable field without `hasDefault` still omits `nil`.
+模型输入中未标记 `hasDefault` 的可空字段传 `nil` 时仍会省略。
 
 ## DateTime precision
 

@@ -12,10 +12,7 @@ final class GeneratedQueryBuildTests: XCTestCase {
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: directory) }
         let process = SelectionCompilerProcess(workspace: root, scratch: directory)
-        let objects = try fm.contentsOfDirectory(
-            at: root.appendingPathComponent(".build/debug/LuxoClient.build"), includingPropertiesForKeys: nil
-        )
-        .filter { $0.lastPathComponent.hasSuffix(".swift.o") }.map(\.path)
+        let objects = try CompilerTestProducts.clientObjects()
         _ = try process.run(
             "swiftc",
             ["-emit-library", "-profile-generate"] + objects
@@ -44,7 +41,7 @@ final class GeneratedQueryBuildTests: XCTestCase {
         """.write(to: main, atomically: true, encoding: .utf8)
         let output = directory.appendingPathComponent("app")
         let args = [
-            "-swift-version", "6", "-I", root.appendingPathComponent(".build/debug/Modules").path,
+            "-swift-version", "6", "-I", CompilerTestProducts.modules.path,
             "-L", directory.path, "-l", "LuxoClient", "-o", output.path, query.path, models.path, main.path,
         ]
         _ = try process.run("swiftc", args)

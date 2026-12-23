@@ -45,7 +45,8 @@ public enum ProjectionInference {
         metadata: Set<String> = [], sealeds: [String: Sealed] = [:]
     ) throws -> [Int: [[String]]] {
         let flow = ProjectionFlow(
-            apis: apis, fields: fields, transparent: transparent, metadata: metadata, sealeds: sealeds)
+            apis: apis, fields: fields, transparent: transparent, metadata: metadata, sealeds: sealeds,
+            compiler: root["compiler_version"]?["full"]?.text.flatMap(SelectionBuild.Compiler.init(rawValue:)))
         try flow.consume(root)
         for offset in flow.required
         where flow.paths[offset, default: []].isEmpty && flow.sealedLeaves[offset, default: []].isEmpty {
@@ -69,6 +70,7 @@ private final class ProjectionFlow {
     let transparent: Set<String>
     let metadata: Set<String>
     let sealeds: [String: ProjectionInference.Sealed]
+    let compiler: SelectionBuild.Compiler?
     var sealedLeaves: [Int: Set<[String]>] = [:]
     var scope: [String: Binding] = [:]
     var paths: [Int: Set<[String]>] = [:]
@@ -76,13 +78,14 @@ private final class ProjectionFlow {
 
     init(
         apis: [String: ProjectionInference.API], fields: [String: ProjectionInference.Field], transparent: Set<String>,
-        metadata: Set<String>, sealeds: [String: ProjectionInference.Sealed]
+        metadata: Set<String>, sealeds: [String: ProjectionInference.Sealed], compiler: SelectionBuild.Compiler?
     ) {
         self.apis = apis
         self.fields = fields
         self.transparent = transparent
         self.metadata = metadata
         self.sealeds = sealeds
+        self.compiler = compiler
     }
 
     func consume(_ node: CompilerASTValue) throws {
@@ -286,22 +289,51 @@ private final class ProjectionFlow {
         if let body = node["body"] { try consume(body) }
     }
 
+    private func iteratorBinding(_ loop: CompilerASTValue) throws -> CompilerASTValue {
+        // The 6.4.4 lowering stores the type-checked makeIterator call in an implicit block.
+        if compiler == .swift644 {
+            guard loop["iterator_var"] == nil, let lowered = loop["desugared_loop"],
+                lowered.kind == "brace_stmt", lowered["implicit"]?.flag == true,
+                let elements = lowered["elements"]?.array, elements.count == 2,
+                elements[0].kind == "pattern_binding_decl", elements[0]["implicit"]?.flag == true,
+                elements[1].kind == "while_stmt", elements[1]["implicit"]?.flag == true
+            else { throw Failure.invalidAST }
+            return elements[0]
+        }
+        guard loop["desugared_loop"] == nil, let binding = loop["iterator_var"] else { throw Failure.invalidAST }
+        return binding
+    }
+
     private func loopOrigin(_ node: CompilerASTValue) throws -> Origin? {
-        guard let entries = node["iterator_var"]?["pattern_entries"]?.array, entries.count == 1,
+        let binding = try iteratorBinding(node)
+        guard let entries = binding["pattern_entries"]?.array, entries.count == 1,
             let iterator = entries[0]["processed_init"], iterator.kind == "call_expr"
         else { throw Failure.invalidAST }
-        guard Self.symbol(iterator["fn"]) == "s:Slss16IndexingIteratorVyxG0B0RtzrlE04makeB0ACyF" else {
+        let indexed = Self.symbol(iterator["fn"]) == "s:Slss16IndexingIteratorVyxG0B0RtzrlE04makeB0ACyF"
+        if !indexed && compiler != .swift644 {
             try consume(iterator)
             return nil
         }
         guard let arguments = iterator["fn"]?["args"]?["args"]?.array, arguments.count == 1,
-            let sequence = arguments[0]["expr"]
+            let receiver = arguments[0]["expr"]
         else { throw Failure.invalidAST }
-        guard sequence["type"]?.text?.hasPrefix("$sSay") == true else {
-            try consume(iterator)
+        let sequence = compiler == .swift644 ? try resolvedSequence(node, receiver: receiver) : receiver
+        guard indexed, sequence["type"]?.text?.hasPrefix("$sSay") == true else {
+            try consume(compiler == .swift644 ? sequence : iterator)
             return nil
         }
         return try evaluate(sequence)
+    }
+
+    private func resolvedSequence(_ loop: CompilerASTValue, receiver: CompilerASTValue) throws -> CompilerASTValue {
+        // The iterator references a placeholder. Only follow the original expression at that exact typed range.
+        guard receiver.kind == "opaque_value_expr", receiver["implicit"]?.flag == true,
+            let type = receiver["type"]?.text, let start = receiver["range"]?["start"]?.integer,
+            let end = receiver["range"]?["end"]?.integer, start >= 0, end >= start,
+            let sequence = loop["parsed_sequence"], sequence["type"]?.text == type,
+            sequence["range"]?["start"]?.integer == start, sequence["range"]?["end"]?.integer == end
+        else { throw Failure.invalidAST }
+        return sequence
     }
 
     private func call(_ node: CompilerASTValue) throws -> Origin? {

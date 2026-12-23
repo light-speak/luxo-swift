@@ -22,16 +22,14 @@ final class GeneratedSelectionBuildTests: XCTestCase {
         for (name, source) in sources {
             try source.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
-        let objects = try fm.contentsOfDirectory(
-            at: root.appendingPathComponent(".build/debug/LuxoClient.build"), includingPropertiesForKeys: nil
-        ).filter { $0.lastPathComponent.hasSuffix(".swift.o") }.map(\.path)
+        let objects = try CompilerTestProducts.clientObjects()
         XCTAssertFalse(objects.isEmpty)
         let executable = directory.appendingPathComponent("check")
         _ = try process.run(
             "swiftc",
             [
                 "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors", "-profile-generate",
-                "-I", root.appendingPathComponent(".build/debug/Modules").path, "-o", executable.path,
+                "-I", CompilerTestProducts.modules.path, "-o", executable.path,
             ]
                 + sources.keys.sorted().map { directory.appendingPathComponent($0).path } + objects)
         _ = try process.run(executable.path, [])
@@ -96,16 +94,14 @@ final class GeneratedSelectionBuildTests: XCTestCase {
         for (name, source) in sources {
             try source.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
-        let objects = try fm.contentsOfDirectory(
-            at: root.appendingPathComponent(".build/debug/LuxoClient.build"), includingPropertiesForKeys: nil
-        ).filter { $0.lastPathComponent.hasSuffix(".swift.o") }.map(\.path)
+        let objects = try CompilerTestProducts.clientObjects()
         XCTAssertFalse(objects.isEmpty)
         let executable = directory.appendingPathComponent("check")
         _ = try process.run(
             "swiftc",
             [
                 "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors", "-profile-generate",
-                "-I", root.appendingPathComponent(".build/debug/Modules").path, "-o", executable.path,
+                "-I", CompilerTestProducts.modules.path, "-o", executable.path,
             ] + sources.keys.sorted().map { directory.appendingPathComponent($0).path } + objects)
         let result = try process.run(executable.path, [])
         XCTAssertEqual(String(decoding: result, as: UTF8.self), "recursive responses passed\n")
@@ -157,10 +153,20 @@ final class GeneratedSelectionBuildTests: XCTestCase {
                 precondition(error.name == "DecodeError")
             }
         }
-        let input = NodeInput(child: NodeInput())
+        let input = NodeInput(child: NodeInput(child: nil, parent: nil), parent: nil)
         var encoder = Encoder()
         try input.writeLuxo(to: &encoder)
-        precondition(!encoder.data.isEmpty)
+        precondition(encoder.data == Data([0, 1, 1, 0, 1, 0, 2, 0, 0, 2, 0, 0]))
+        let jsonEncoder = JSONEncoder()
+        jsonEncoder.outputFormatting = [.sortedKeys]
+        let encoded = try jsonEncoder.encode(input)
+        precondition(encoded == Data(#"{"child":{"child":null,"parent":null},"parent":null}"#.utf8))
+        do {
+            _ = try JSONDecoder().decode(NodeInput.self, from: Data(#"{"child":{"child":null},"parent":null}"#.utf8))
+            fatalError("missing recursive parent accepted")
+        } catch DecodingError.keyNotFound(let key, let context) {
+            precondition(key.stringValue == "parent" && context.codingPath.map { $0.stringValue } == ["child"])
+        }
         print("recursive responses passed")
         """#
 
@@ -186,7 +192,7 @@ final class GeneratedSelectionBuildTests: XCTestCase {
                 "swiftc",
                 [
                     "-typecheck", "-swift-version", "6", "-warnings-as-errors", "-I",
-                    root.appendingPathComponent(".build/debug/Modules").path, file.path,
+                    CompilerTestProducts.modules.path, file.path,
                 ])
         }
     }
@@ -199,9 +205,7 @@ final class GeneratedSelectionBuildTests: XCTestCase {
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: directory) }
         let process = SelectionCompilerProcess(workspace: root, scratch: directory)
-        let objectDirectory = root.appendingPathComponent(".build/debug/LuxoClient.build")
-        let objects = try fm.contentsOfDirectory(at: objectDirectory, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasSuffix(".swift.o") }.map(\.path)
+        let objects = try CompilerTestProducts.clientObjects()
         XCTAssertFalse(objects.isEmpty)
         _ = try process.run(
             "swiftc",
@@ -224,7 +228,7 @@ final class GeneratedSelectionBuildTests: XCTestCase {
             workspace: directory, manifest: manifest,
             arguments: [
                 "-swift-version", "6", "-parse-as-library", "-I",
-                root.appendingPathComponent(".build/debug/Modules").path,
+                CompilerTestProducts.modules.path,
                 "-L", directory.path, "-l", "LuxoClient", "-o", output.path,
             ] + sources.keys.sorted().map { directory.appendingPathComponent($0).path })
         let result = try process.run(output.path, [])
@@ -233,7 +237,7 @@ final class GeneratedSelectionBuildTests: XCTestCase {
         XCTAssertEqual(
             try String(contentsOf: directory.appendingPathComponent("App.swift"), encoding: .utf8), Self.application)
         try verifyImportedClient(
-            directory: directory, root: root, process: process, generator: generator, schema: schema)
+            directory: directory, process: process, generator: generator, schema: schema)
         if ProcessInfo.processInfo.environment["LUXO_IOS_TYPECHECK"] == "1" {
             try verifyIOSGeneratedClient(
                 directory: directory, root: root, process: process, sources: sources.keys.sorted())
@@ -272,9 +276,9 @@ final class GeneratedSelectionBuildTests: XCTestCase {
     }
 
     private func verifyImportedClient(
-        directory: URL, root: URL, process: SelectionCompilerProcess, generator: LuxoCodegen, schema: LuxoSchema
+        directory: URL, process: SelectionCompilerProcess, generator: LuxoCodegen, schema: LuxoSchema
     ) throws {
-        let modules = root.appendingPathComponent(".build/debug/Modules").path
+        let modules = CompilerTestProducts.modules.path
         let generated = ["Models.swift", "Decoders.swift", "Schema.swift", "Client.swift"].map {
             directory.appendingPathComponent($0).path
         }

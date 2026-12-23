@@ -64,7 +64,7 @@ struct SwiftSealedPlan {
             }
             return .init(
                 id: param.id, name: name, type: param.type, typeName: param.typeName,
-                nullable: param.nullable, isList: param.isList, relation: false)
+                nullable: param.nullable, isList: param.isList, relation: false, hasDefault: param.hasDefault)
         }
     }
 }
@@ -191,11 +191,27 @@ extension LuxoCodegen {
         return out + "        }\n    }\n"
     }
 
-    private func sealedInputType(_ field: LuxoField, param: LuxoParam, schema: LuxoSchema, usages: TypeUsages) -> String
-    {
+    func inputFieldType(_ field: LuxoField, schema: LuxoSchema, usages: TypeUsages) -> String {
         let base = resolveFieldType(field, schema: schema, usages: usages, input: true)
-        if param.hasDefault == true && param.nullable == true { return "LuxoOptional<\(base)>" }
-        return base + (param.nullable == true || param.hasDefault == true ? "?" : "")
+        if field.hasDefault == true && field.nullable == true { return "LuxoOptional<\(base)>" }
+        return base + (field.nullable == true || field.hasDefault == true ? "?" : "")
+    }
+
+    func modelInputOmitsNil(_ field: LuxoField, modelInput: Bool) -> Bool {
+        // Model inputs without an explicit omission flag retain their optional field API.
+        modelInput && field.nullable == true && field.hasDefault != true
+    }
+
+    func inputFieldParameter(_ field: LuxoField, schema: LuxoSchema, usages: TypeUsages, modelInput: Bool = false)
+        -> String
+    {
+        var initial = ""
+        if field.hasDefault == true {
+            initial = field.nullable == true ? " = .absent" : " = nil"
+        } else if modelInputOmitsNil(field, modelInput: modelInput) {
+            initial = " = nil"
+        }
+        return "\(field.name): \(inputFieldType(field, schema: schema, usages: usages))\(initial)"
     }
 
     private func sealedInputPayload(_ variant: SwiftSealedPlan.Variant, schema: LuxoSchema, usages: TypeUsages)
@@ -204,72 +220,67 @@ extension LuxoCodegen {
         var out = "public struct \(variant.input): Codable, Sendable, LuxoBinaryEncodable, LuxoJSONSchemaProviding {\n"
         out +=
             "    public static let luxoJSONSchema = LuxoJSONReadSchema.model(\(SwiftEnumCodegen.literal(variant.owner + "." + variant.declaration.name)), types: LUXO_SELECTION_TYPES)\n"
-        let fields = Array(zip(variant.fields, variant.declaration.fields))
-        for (field, param) in fields {
+        for field in variant.fields {
             out +=
-                "    public let \(field.name): \(sealedInputType(field, param: param, schema: schema, usages: usages))\n"
+                "    public let \(field.name): \(inputFieldType(field, schema: schema, usages: usages))\n"
         }
-        let parameters = fields.map { field, param in
-            let initial = param.hasDefault == true ? (param.nullable == true ? " = .absent" : " = nil") : ""
-            return "\(field.name): \(sealedInputType(field, param: param, schema: schema, usages: usages))\(initial)"
+        let parameters = variant.fields.map { field in
+            inputFieldParameter(field, schema: schema, usages: usages)
         }.joined(separator: ", ")
         out += "    public init(\(parameters)) {\n"
         for field in variant.fields { out += "        self.\(field.name) = \(field.name)\n" }
         out += "    }\n" + payloadKeys(variant)
-        out += sealedInputCodable(variant, schema: schema, usages: usages)
+        out += inputFieldCodable(
+            variant.fields, schema: schema, usages: usages, closedJSONFields: variant.declaration.fields.map(\.name))
         out += sealedInputRow(variant, schema: schema)
         return out + "}\n\n"
     }
 
-    private func sealedInputCodable(_ variant: SwiftSealedPlan.Variant, schema: LuxoSchema, usages: TypeUsages)
-        -> String
-    {
-        let fields = Array(zip(variant.fields, variant.declaration.fields))
+    func inputFieldCodable(
+        _ fields: [LuxoField], schema: LuxoSchema, usages: TypeUsages, modelInput: Bool = false,
+        closedJSONFields: [String]? = nil
+    ) -> String {
+        let binding = fields.isEmpty && closedJSONFields == nil ? "_" : "let container"
         var out =
-            "    public init(from decoder: Swift.Decoder) throws {\n        let container = try decoder.container(keyedBy: CodingKeys.self)\n"
-        out += sealedJSONKeyValidation(variant.declaration.fields.map(\.name))
-        for (field, param) in fields {
-            let base =
-                resolveFieldType(field, schema: schema, usages: usages, input: true)
-                + (param.nullable == true ? "?" : "")
-            let value = "try container.decode(\(base).self, forKey: .\(field.name))"
-            if param.hasDefault == true {
+            "    public init(from decoder: Swift.Decoder) throws {\n        \(binding) = try decoder.container(keyedBy: CodingKeys.self)\n"
+        if let closedJSONFields { out += sealedJSONKeyValidation(closedJSONFields) }
+        for field in fields {
+            let base = resolveFieldType(field, schema: schema, usages: usages, input: true)
+            let implicit = modelInputOmitsNil(field, modelInput: modelInput)
+            let method = implicit ? "decodeIfPresent" : "decode"
+            let type = !implicit && field.nullable == true ? base + "?" : base
+            let value = "try container.\(method)(\(type).self, forKey: .\(field.name))"
+            if field.hasDefault == true {
                 out +=
-                    "        self.\(field.name) = container.contains(.\(field.name)) ? \(param.nullable == true ? ".present(\(value))" : value) : \(param.nullable == true ? ".absent" : "nil")\n"
+                    "        self.\(field.name) = container.contains(.\(field.name)) ? \(field.nullable == true ? ".present(\(value))" : value) : \(field.nullable == true ? ".absent" : "nil")\n"
             } else {
                 out += "        self.\(field.name) = \(value)\n"
             }
         }
         out +=
             "    }\n    public func encode(to encoder: Swift.Encoder) throws {\n        \(fields.isEmpty ? "_" : "var container") = encoder.container(keyedBy: CodingKeys.self)\n"
-        for (field, param) in fields {
-            if param.hasDefault == true && param.nullable == true {
-                out +=
-                    "        if case .present(let value) = self.\(field.name) { try container.encode(value, forKey: .\(field.name)) }\n"
-            } else if param.hasDefault == true {
-                out +=
-                    "        if let value = self.\(field.name) { try container.encode(value, forKey: .\(field.name)) }\n"
-            } else {
-                out += "        try container.encode(self.\(field.name), forKey: .\(field.name))\n"
-            }
+        out += visitInputFields(fields, modelInput: modelInput) { _, field, value in
+            "        try container.encode(\(value), forKey: .\(field.name))\n"
         }
         return out + "    }\n"
     }
 
     /// Omission and explicit null use the same static branch in binary and JSON projections.
-    private func sealedVisit(_ variant: SwiftSealedPlan.Variant, body: (LuxoField, LuxoParam, String) -> String)
-        -> String
-    {
+    func visitInputFields(
+        _ fields: [LuxoField], modelInput: Bool = false, reference: (LuxoField) -> String = { "self.\($0.name)" },
+        body: (Int, LuxoField, String) -> String
+    ) -> String {
         var out = ""
-        for (field, param) in zip(variant.fields, variant.declaration.fields) {
-            let reference = "self.\(field.name)"
-            let value = param.hasDefault == true ? "value" : reference
-            let statement = body(field, param, value)
+        for (index, field) in fields.enumerated() {
+            let source = reference(field)
+            let implicit = modelInputOmitsNil(field, modelInput: modelInput)
+            let value = field.hasDefault == true ? "presentValue" : implicit ? "value" : source
+            let statement = body(index, field, value)
             if statement.isEmpty { continue }
-            if param.hasDefault == true && param.nullable == true {
-                out += "        if case .present(let value) = \(reference) {\n" + statement + "        }\n"
-            } else if param.hasDefault == true {
-                out += "        if let value = \(reference) {\n" + statement + "        }\n"
+            if field.hasDefault == true && field.nullable == true {
+                out += "        if case .present(let \(value)) = \(source) {\n" + statement + "        }\n"
+            } else if field.hasDefault == true || implicit {
+                out += "        if let \(value) = \(source) {\n" + statement + "        }\n"
             } else {
                 out += statement
             }
@@ -284,31 +295,31 @@ extension LuxoCodegen {
             "    fileprivate func writeLuxo(to encoder: inout Encoder, depth: Swift.Int) throws {\n        guard depth < 64 else { throw LuxoError(code: 0, message: \"model nesting exceeds 64 levels\", name: \"EncodingError\") }\n"
         let strings = variant.fields.contains { $0.isList != true && ($0.type == "String" || $0.type == "Enum") }
         out += strings ? "        var arena = 0\n" : ""
-        out += sealedVisit(variant) { field, param, value in
+        out += visitInputFields(variant.fields) { _, field, value in
             guard field.isList != true, field.type == "String" || field.type == "Enum" else { return "" }
             let member = field.type == "Enum" ? ".rawValue" : ""
-            return param.nullable == true
+            return field.nullable == true
                 ? "        arena += \(value).map { $0\(member).utf8.count } ?? 0\n"
                 : "        arena += \(value)\(member).utf8.count\n"
         }
         out += "        encoder.writeVarint(\(strings ? "Swift.UInt64(arena)" : "0"))\n"
-        out += sealedVisit(variant) { field, param, value in
+        out += visitInputFields(variant.fields) { _, field, value in
             var text = "        encoder.writeVarint(\(field.id))\n"
-            if param.nullable == true { text += "        if let value = \(value) {\n        encoder.writeBool(true)\n" }
-            text += sealedInputValue(field, value: param.nullable == true ? "value" : value, schema: schema)
-            if param.nullable == true { text += "        } else { encoder.writeBool(false) }\n" }
+            if field.nullable == true { text += "        if let value = \(value) {\n        encoder.writeBool(true)\n" }
+            text += sealedInputValue(field, value: field.nullable == true ? "value" : value, schema: schema)
+            if field.nullable == true { text += "        } else { encoder.writeBool(false) }\n" }
             return text
         }
         out += "        encoder.writeEnd()\n    }\n    public func luxoJSONValue() throws -> LuxoValue {\n"
         if variant.fields.isEmpty { return out + "        return .object([:])\n    }\n" }
         out += "        var values: [String: LuxoValue] = [:]\n"
-        out += sealedVisit(variant) { field, param, value in
+        out += visitInputFields(variant.fields) { index, field, value in
             let expression = typedTransportExpression(
                 type: field.type, typeName: field.typeName, list: field.isList == true,
-                value: param.nullable == true ? "value" : value, schema: schema
+                value: field.nullable == true ? "value" : value, schema: schema
             ).source
-            let key = SwiftEnumCodegen.literal(param.name)
-            return param.nullable == true
+            let key = SwiftEnumCodegen.literal(variant.declaration.fields[index].name)
+            return field.nullable == true
                 ? "        if let value = \(value) { values[\(key)] = \(expression) } else { values[\(key)] = .null }\n"
                 : "        values[\(key)] = \(expression)\n"
         }

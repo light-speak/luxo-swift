@@ -38,7 +38,7 @@ jobs:
         run: swift package resolve
 
       - name: Check formatting
-        run: swift format lint --recursive --strict Sources Tests Benchmarks Package.swift
+        run: swift format lint --recursive --strict Sources Tests Benchmarks Plugins Package.swift
 
       - name: Build release with strict concurrency
         run: swift build -c release -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
@@ -87,7 +87,7 @@ jobs:
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -105,6 +105,16 @@ jobs:
             swiftc -typecheck -module-name LuxoClient -swift-version 6 -warnings-as-errors -strict-concurrency=complete \
               -target "$arch-apple-macos13.0" -sdk "$macos_sdk_path" Sources/LuxoClient/*.swift
           done
+
+      - name: Check automatic selection with Apple Swift 6.4.4
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+          LUXO_XCODE_BUILD: '1'
+        run: |
+          set -euo pipefail
+          swiftc --version
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          SDKROOT="$sdk" swift test --filter LuxoCompilerTests -Xswiftc -warnings-as-errors
 
   thread-sanitizer:
     runs-on: macos-26
