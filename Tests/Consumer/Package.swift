@@ -14,13 +14,6 @@ let package = Package(
                 .product(name: "LuxoClient", package: "luxo-swift"),
                 .product(name: "LuxoCompiler", package: "luxo-swift"),
             ]
-        ),
-        .executableTarget(
-            name: "LuxoGeneratedConsumer",
-            dependencies: [
-                .product(name: "LuxoClient", package: "luxo-swift")
-            ],
-            path: ".tmp/generated-consumer"
-        ),
+        )
     ]
 )
