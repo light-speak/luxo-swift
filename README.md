@@ -603,10 +603,22 @@ let codegen = try LuxoCodegen(
 try await codegen.generate(outputDir: "Sources/YourApp/Luxo", packageName: "YourApp")
 ```
 
+For SwiftPM, generate the files first, then add `exclude: ["Luxo/LuxoSelection.json"]`
+to the `YourApp` target in `Package.swift`. The path is relative to that target's
+source directory. Keep the file on disk for `luxo-build --manifest`. It belongs
+to the build tool and does not need to ship in the app. Swift 6.4.4 can reject
+an unhandled JSON file when warnings are treated as errors.
+
+使用 SwiftPM 时，先生成文件，再在 `Package.swift` 的 `YourApp` 目标中加上
+`exclude: ["Luxo/LuxoSelection.json"]`。路径相对于该目标的源码目录。
+保留清单供 `luxo-build --manifest` 读取，无需把它打包进应用。
+Swift 6.4.4 开启警告视为错误时，未处理的 JSON 文件会导致构建失败。
+
 Generates:
 - `Models.swift` — typed Codable outputs and `LuxoBinaryEncodable` inputs; native binary writers and typed JSON projections avoid intermediate JSON encoding/decoding
 - `Decoders.swift` — binary decoders per model
 - `Schema.swift` — API schema map
+- `Queries.swift` — typed query helpers
 - `LuxoSelection.json` — build-time API/field catalog, resolved to real compiler symbols before injection
 - `Client.swift` — typed client with async/await methods
 
@@ -882,6 +894,12 @@ multi-service routing or network performance, and do not waive performance gates
 错误/分页形状、多服务路由或网络性能验收完成，不放宽性能门禁。
 
 ### Generated scalar responses / 生成的标量响应
+
+Run `python3 Scripts/test-consumer.py` from this checkout to generate a fresh
+[SwiftPM app](Tests/Consumer/Generated/Package.swift) and test it in Debug and Release.
+
+在仓库根目录执行 `python3 Scripts/test-consumer.py`，即可从本地 Schema 生成
+[SwiftPM 应用](Tests/Consumer/Generated/Package.swift)，并验证 Debug 和 Release 两种构建。
 
 Generated enums preserve known cases such as `.open` and expose new server values as
 `.unknown(String)`. Use `Status(rawValue: text)` to classify a value, `rawValue` to

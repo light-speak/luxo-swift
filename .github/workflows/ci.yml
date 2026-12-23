@@ -76,6 +76,9 @@ jobs:
           bash Scripts/check-coverage-test.sh
           bash Scripts/check-coverage.sh 90.0 coverage.lcov
 
+      - name: Verify the generated consumer with Apple Swift 6.3.3
+        run: python3 Scripts/test-consumer.py
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
@@ -87,7 +90,7 @@ jobs:
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -116,6 +119,11 @@ jobs:
           sdk="$(xcrun --sdk macosx --show-sdk-path)"
           SDKROOT="$sdk" swift test --filter LuxoCompilerTests -Xswiftc -warnings-as-errors
 
+      - name: Verify the generated consumer with Apple Swift 6.4.4
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+        run: python3 Scripts/test-consumer.py
+
   thread-sanitizer:
     runs-on: macos-26
     timeout-minutes: 30
@@ -132,57 +140,3 @@ jobs:
 
       - name: Test NIO lifecycle with Thread Sanitizer
         run: python3 Scripts/test-nio.py --sanitize-thread
-
-  external-consumer:
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Build package as an external consumer
-        run: |
-          mkdir -p Tests/Consumer/.tmp/generated-consumer
-          cp Tests/Consumer/Fixtures/GeneratedMain.swift Tests/Consumer/.tmp/generated-consumer/main.swift
-          cp Tests/Consumer/Fixtures/ScalarResponses.swift Tests/Consumer/.tmp/generated-consumer/ScalarResponses.swift
-          cp Tests/Consumer/Fixtures/ScalarResponseBenchmark.swift Tests/Consumer/.tmp/generated-consumer/ScalarResponseBenchmark.swift
-          cp Tests/Consumer/Fixtures/StructuredResponses.swift Tests/Consumer/.tmp/generated-consumer/StructuredResponses.swift
-          cp Tests/Consumer/Fixtures/JSONProjection.swift Tests/Consumer/.tmp/generated-consumer/JSONProjection.swift
-          cp Tests/Consumer/Fixtures/EnumResponses.swift Tests/Consumer/.tmp/generated-consumer/EnumResponses.swift
-          swift build \
-            --package-path Tests/Consumer \
-            --product LuxoConsumer \
-            --scratch-path .tmp/consumer-build \
-            -Xswiftc -warnings-as-errors \
-            -Xswiftc -strict-concurrency=complete
-
-      - name: Generate and compile a schema consumer
-        run: |
-          python3 -m http.server 18080 --bind 127.0.0.1 --directory Tests/Consumer/Fixtures &
-          server_pid=$!
-          trap 'kill "${server_pid}"' EXIT
-          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:18080/luxo.schema.json
-          .tmp/consumer-build/debug/LuxoConsumer --generate http://127.0.0.1:18080/luxo.schema.json Tests/Consumer/.tmp/generated-consumer
-          cp Tests/Consumer/Fixtures/GeneratedMain.swift Tests/Consumer/.tmp/generated-consumer/main.swift
-          cp Tests/Consumer/Fixtures/ScalarResponses.swift Tests/Consumer/.tmp/generated-consumer/ScalarResponses.swift
-          cp Tests/Consumer/Fixtures/ScalarResponseBenchmark.swift Tests/Consumer/.tmp/generated-consumer/ScalarResponseBenchmark.swift
-          cp Tests/Consumer/Fixtures/StructuredResponses.swift Tests/Consumer/.tmp/generated-consumer/StructuredResponses.swift
-          cp Tests/Consumer/Fixtures/JSONProjection.swift Tests/Consumer/.tmp/generated-consumer/JSONProjection.swift
-          cp Tests/Consumer/Fixtures/EnumResponses.swift Tests/Consumer/.tmp/generated-consumer/EnumResponses.swift
-          swift build \
-            --package-path Tests/Consumer \
-            --product LuxoGeneratedConsumer \
-            --scratch-path .tmp/generated-consumer-build \
-            -Xswiftc -warnings-as-errors \
-            -Xswiftc -strict-concurrency=complete
-          .tmp/generated-consumer-build/debug/LuxoGeneratedConsumer
-          # GeneratedSelectionBuildTests in the quality job verifies per-call selections.
-
-      - name: Run optimized generated consumer
-        run: |
-          swift run \
-            --package-path Tests/Consumer \
-            --scratch-path .tmp/generated-consumer-build \
-            -c release \
-            -Xswiftc -warnings-as-errors \
-            -Xswiftc -strict-concurrency=complete \
-            LuxoGeneratedConsumer

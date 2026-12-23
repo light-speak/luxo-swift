@@ -10,7 +10,7 @@ struct LuxoConsumer {
                 endpoint: CommandLine.arguments[2],
                 introspectionKey: "consumer-fixture-key"
             )
-            try await codegen.generate(outputDir: CommandLine.arguments[3])
+            try await codegen.generate(outputDir: CommandLine.arguments[3], packageName: "LuxoGeneratedConsumer")
             return
         }
 
