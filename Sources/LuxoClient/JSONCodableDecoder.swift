@@ -400,7 +400,7 @@ final class JSONCodableDecoder: Swift.Decoder {
     }
 
     func jsonValue() throws -> JSONValue {
-        let value = try JSONValue(document.value(range))
+        let value = try document.read(range) { try $0.jsonValue() }
         observe(wholeValue: true) { try $0.validateDiscarded(JSONValue.self) }
         checked = true
         return value

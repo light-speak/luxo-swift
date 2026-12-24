@@ -76,7 +76,7 @@ extension JSONReader {
         whitespace()
         switch schema.shape {
         case .json:
-            return try schemaValue(materialize: materialize)
+            return try jsonField(materialize: materialize)
         case .model(let name, let types):
             return try model(name: name, types: types, objectDepth: objectDepth, materialize: materialize)
         case .sealedPayload(let name, let types):
@@ -191,6 +191,13 @@ extension JSONReader {
             }
             return try model(name: name, types: types, objectDepth: objectDepth, materialize: materialize)
         }
+        if field.type == "JSON" { return try jsonField(materialize: materialize) }
+        return try schemaValue(materialize: materialize)
+    }
+
+    // Keep null and scalars in their original form for Optional and single-value decoders.
+    private mutating func jsonField(materialize: Bool) throws -> LuxoValue {
+        if materialize, current == 91 || current == 123 { return .json(try jsonValue()) }
         return try schemaValue(materialize: materialize)
     }
 

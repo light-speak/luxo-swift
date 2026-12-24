@@ -1,5 +1,23 @@
 import Foundation
 
+// Decode either tree directly so a JSON field never needs a second recursive walk.
+private protocol JSONReadValue {
+    static var null: Self { get }
+    static func bool(_ value: Bool) -> Self
+    static func int(_ value: Int64) -> Self
+    static func jsonNumber(_ value: JSONNumber) -> Self
+    static func string(_ value: String) -> Self
+    static func array(_ values: [Self]) -> Self
+    static func object(_ values: [String: Self]) -> Self
+}
+
+extension LuxoValue: JSONReadValue {}
+
+extension JSONValue: JSONReadValue {
+    fileprivate static func int(_ value: Int64) -> Self { .integer(value) }
+    fileprivate static func jsonNumber(_ value: JSONNumber) -> Self { .rawNumber(value) }
+}
+
 /// A single UTF-8 pass; numbers are never routed through Foundation numeric objects.
 struct JSONReader {
     let bytes: UnsafeBufferPointer<UInt8>
@@ -49,6 +67,14 @@ struct JSONReader {
     }
 
     mutating func value(depth: Int) throws -> LuxoValue {
+        try readValue(depth: depth)
+    }
+
+    mutating func jsonValue() throws -> JSONValue {
+        try readValue(depth: 0)
+    }
+
+    private mutating func readValue<Value: JSONReadValue>(depth: Int) throws -> Value {
         whitespace()
         switch current {
         case 34: return .string(try string())
@@ -57,7 +83,7 @@ struct JSONReader {
         case 110: try keyword("null"); return .null
         case 116: try keyword("true"); return .bool(true)
         case 102: try keyword("false"); return .bool(false)
-        default: return try number()
+        default: return try readNumber()
         }
     }
 
@@ -71,6 +97,10 @@ struct JSONReader {
     }
 
     mutating func number() throws -> LuxoValue {
+        try readNumber()
+    }
+
+    private mutating func readNumber<Value: JSONReadValue>() throws -> Value {
         let token = try numberToken()
         let literal = String(decoding: bytes[token.range], as: UTF8.self)
         if token.integral, literal != "-0", let integer = Int64(literal) { return .int(integer) }
@@ -106,33 +136,33 @@ struct JSONReader {
         digits()
     }
 
-    private mutating func array(depth: Int) throws -> LuxoValue {
+    private mutating func array<Value: JSONReadValue>(depth: Int) throws -> Value {
         guard depth < 128 else { throw invalid() }
         offset += 1
         whitespace()
-        var values: [LuxoValue] = []
+        var values: [Value] = []
         if take(93) { return .array(values) }
         repeat {
             guard values.count < 1_000_000 else { throw invalid() }
-            values.append(try value(depth: depth + 1))
+            values.append(try readValue(depth: depth + 1))
             whitespace()
             if take(93) { return .array(values) }
             guard take(44) else { throw invalid() }
         } while true
     }
 
-    private mutating func object(depth: Int) throws -> LuxoValue {
+    private mutating func object<Value: JSONReadValue>(depth: Int) throws -> Value {
         guard depth < 128 else { throw invalid() }
         offset += 1
         whitespace()
-        var values: [String: LuxoValue] = [:]
+        var values: [String: Value] = [:]
         if take(125) { return .object(values) }
         repeat {
             whitespace()
             let key = try string()
             whitespace()
             guard take(58) else { throw invalid() }
-            values[key] = try value(depth: depth + 1)
+            values[key] = try readValue(depth: depth + 1)
             whitespace()
             if take(125) { return .object(values) }
             guard take(44) else { throw invalid() }

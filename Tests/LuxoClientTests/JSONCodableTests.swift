@@ -774,6 +774,125 @@ final class JSONCodableTests: XCTestCase {
                 DictionaryRoot.self, from: Data("{\"metadata\":\(json),\"values\":{\"0\":{}}}".utf8)))
     }
 
+    func testAsyncModelAndJSONContainerBudgetsAreIndependent() async throws {
+        for lists in [true, false] {
+            var metadata = "9007199254740993"
+            for _ in 0..<128 {
+                metadata = lists ? "[\(metadata)]" : "{\"leaf\":\(metadata)}"
+            }
+            var text = "{\"metadata\":\(metadata)}"
+            for _ in 1..<64 { text = "{\"children\":[\(text)]}" }
+            var node = try LuxoJSONDecoder().decode(HandwrittenNode.self, from: Data(text.utf8))
+            for _ in 1..<64 { node = try XCTUnwrap(node.children?.first) }
+            var value = try XCTUnwrap(node.metadata)
+            for _ in 0..<128 {
+                switch value {
+                case .array(let items) where lists: value = try XCTUnwrap(items.first)
+                case .object(let fields) where !lists: value = try XCTUnwrap(fields["leaf"])
+                default: return XCTFail("lost a nested JSON container")
+                }
+            }
+            XCTAssertEqual(value, .integer(9_007_199_254_740_993))
+        }
+    }
+
+    func testAsyncTypedJSONContainersWithinModel() async throws {
+        final class Node: Decodable {
+            let children: [Node]?
+            let values: [JSONValue]?
+            let fields: [String: JSONValue]?
+        }
+        let json = String(repeating: "[", count: 128) + "1e400" + String(repeating: "]", count: 128)
+        var text = "{\"values\":[\(json)],\"fields\":{\"name\":\(json)}}"
+        for _ in 1..<64 { text = "{\"children\":[\(text)]}" }
+        var node = try LuxoJSONDecoder().decode(Node.self, from: Data(text.utf8))
+        for _ in 1..<64 { node = try XCTUnwrap(node.children?.first) }
+        let expected = try JSONValue.parse(Data(json.utf8))
+        XCTAssertEqual(node.values?.first, expected)
+        XCTAssertEqual(node.fields?["name"], expected)
+    }
+
+    func testAsyncSchemaModelWithNestedJSONFields() async throws {
+        struct Record: Decodable, LuxoJSONSchemaProviding {
+            let document: JSONValue
+            let pages: [JSONValue?]
+            static var luxoJSONSchema: LuxoJSONReadSchema {
+                .model(
+                    "Record",
+                    types: [
+                        "Record": [
+                            "document": .init(fieldID: 1, type: "JSON"),
+                            "pages": .init(fieldID: 2, type: "JSON", isList: true),
+                        ]
+                    ])
+            }
+        }
+        final class Node: Decodable {
+            let children: [Node]?
+            let record: Record?
+        }
+        let json = String(repeating: "[", count: 128) + "-0" + String(repeating: "]", count: 128)
+        var text = "{\"record\":{\"document\":\(json),\"pages\":[null,\(json)]}}"
+        for _ in 1..<63 { text = "{\"children\":[\(text)]}" }
+        var node = try LuxoJSONDecoder().decode(Node.self, from: Data(text.utf8))
+        for _ in 1..<63 { node = try XCTUnwrap(node.children?.first) }
+        let record = try XCTUnwrap(node.record)
+        let expected = try JSONValue.parse(Data(json.utf8))
+        XCTAssertEqual(record.document, expected)
+        XCTAssertEqual(record.pages, [nil, expected])
+    }
+
+    func testSchemaJSONFieldsCanStillUseCustomCodableAndOptionals() throws {
+        struct Payload: Decodable, LuxoJSONSchemaProviding {
+            let object: [String: [Int?]]
+            let list: [[String: JSONValue]]
+            let absent: JSONValue?
+            let explicit: JSONValue
+            let number: Int64
+            static var luxoJSONSchema: LuxoJSONReadSchema {
+                .model(
+                    "Payload",
+                    types: [
+                        "Payload": [
+                            "object": .init(fieldID: 1, type: "JSON"),
+                            "list": .init(fieldID: 2, type: "JSON"),
+                            "absent": .init(fieldID: 3, type: "JSON"),
+                            "explicit": .init(fieldID: 4, type: "JSON"),
+                            "number": .init(fieldID: 5, type: "JSON"),
+                        ]
+                    ])
+            }
+        }
+        let text = """
+            {"object":{"a":[1,null,-2]},"list":[{"b":[true,"v"]}],"absent":null,"explicit":null,"number":9007199254740993}
+            """
+        let payload = try LuxoJSONDecoder().decode(Payload.self, from: Data(text.utf8))
+        XCTAssertEqual(payload.object, ["a": [1, nil, -2]])
+        XCTAssertEqual(payload.list, [["b": .array([.bool(true), .string("v")])]])
+        XCTAssertNil(payload.absent)
+        XCTAssertEqual(payload.explicit, .null)
+        XCTAssertEqual(payload.number, 9_007_199_254_740_993)
+    }
+
+    func testSchemaJSONNumbersDuplicateKeysAndDepthLimits() throws {
+        struct Payload: Decodable, LuxoJSONSchemaProviding {
+            let value: JSONValue
+            static var luxoJSONSchema: LuxoJSONReadSchema {
+                .model("Payload", types: ["Payload": ["value": .init(fieldID: 1, type: "JSON")]])
+            }
+        }
+        let decoder = LuxoJSONDecoder()
+        let text = #"{"value":{"number":-0,"number":1e400,"nested":[null,-0,9223372036854775808]}}"#
+        let result = try decoder.decode(Payload.self, from: Data(text.utf8))
+        let expected = try JSONValue.parse(Data(#"{"number":1e400,"nested":[null,-0,9223372036854775808]}"#.utf8))
+        XCTAssertEqual(result.value, expected)
+        let invalid = String(repeating: "[", count: 129) + "1" + String(repeating: "]", count: 129)
+        let discarded = "{\"value\":\(invalid),\"value\":{}}"
+        XCTAssertThrowsError(try decoder.decode(Payload.self, from: Data(discarded.utf8))) { error in
+            XCTAssertEqual((error as? LuxoError)?.name, "ParseError")
+        }
+    }
+
     func testNoSchemaHTTPReturnsModelBytesForTypedCodableValidation() async throws {
         let text = handwrittenJSON(64, lists: true, json: 128)
         let transport = HTTPTransport(backend: HandwrittenBackend(response: Data("{\"data\":\(text)}".utf8)))
