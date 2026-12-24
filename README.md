@@ -628,6 +628,14 @@ strict; a schema type used for both input and output generates `Foo` and
 `FooInput`. Call `try field.requireValue()` after selecting a field; attempting
 to read an unselected field throws `SelectionError`.
 
+For a relation such as `teams: [Team] @via(memberships.team)`, select
+`teams{name}` directly. The server follows the relationship. Schema tools can
+inspect `model.viaPaths?["teams"]` and `field.relationKind == .via`.
+
+声明 `teams: [Team] @via(memberships.team)` 后，客户端直接选择 `teams{name}`，
+服务端负责关联查询。需要展示关联路径的工具可以读取 `model.viaPaths?["teams"]`
+和 `field.relationKind == .via`。
+
 Regenerate clients to enforce JSON model/type list projections: every record,
 including pagination items and nested lists, must contain at least one schema
 field. Empty or unknown-only records fail decoding; selected nullable `null`

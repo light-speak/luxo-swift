@@ -496,14 +496,17 @@ public struct LuxoModel: Codable, Sendable {
     public let usage: TypeUsage?
     public let fields: [LuxoField]
     public let computedSources: [String: LuxoComputedSource]?
+    public let viaPaths: [String: LuxoViaPath]?
 
     public init(
-        name: String, usage: TypeUsage? = nil, fields: [LuxoField], computedSources: [String: LuxoComputedSource]? = nil
+        name: String, usage: TypeUsage? = nil, fields: [LuxoField],
+        computedSources: [String: LuxoComputedSource]? = nil, viaPaths: [String: LuxoViaPath]? = nil
     ) {
         self.name = name
         self.usage = usage
         self.fields = fields
         self.computedSources = computedSources
+        self.viaPaths = viaPaths
     }
 }
 
@@ -517,6 +520,24 @@ public struct LuxoComputedSource: Codable, Sendable {
     }
 }
 
+/// The direct collection and member relations behind a projected list.
+public struct LuxoViaPath: Codable, Sendable {
+    public let collection: String
+    public let member: String
+
+    public init(collection: String, member: String) {
+        self.collection = collection
+        self.member = member
+    }
+}
+
+public enum LuxoRelationKind: String, Codable, Sendable {
+    case belongsTo
+    case hasMany
+    case hasOne
+    case via
+}
+
 public struct LuxoField: Codable, Sendable {
     public let id: Int
     public let name: String
@@ -525,11 +546,12 @@ public struct LuxoField: Codable, Sendable {
     public let nullable: Bool?
     public let isList: Bool?
     public let relation: Bool?
+    public let relationKind: LuxoRelationKind?
     public let hasDefault: Bool?
 
     init(
         id: Int, name: String, type: String, typeName: String?, nullable: Bool?, isList: Bool?, relation: Bool?,
-        hasDefault: Bool? = nil
+        hasDefault: Bool? = nil, relationKind: LuxoRelationKind? = nil
     ) {
         self.id = id
         self.name = name
@@ -538,6 +560,7 @@ public struct LuxoField: Codable, Sendable {
         self.nullable = nullable
         self.isList = isList
         self.relation = relation
+        self.relationKind = relationKind
         self.hasDefault = hasDefault
     }
 }

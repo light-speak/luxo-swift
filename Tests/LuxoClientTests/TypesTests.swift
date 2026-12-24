@@ -2,6 +2,49 @@ import XCTest
 @testable import LuxoClient
 
 final class TypesTests: XCTestCase {
+    func testViaMetadataSurvivesSchemaRoundTrip() throws {
+        let input = """
+            {"models":{"Account":{"name":"Account","fields":[
+              {"id":1,"name":"id","type":"Int"},
+              {"id":2,"name":"links","type":"Model","relation":true,"relationKind":"hasMany"},
+              {"id":3,"name":"teams","type":"Model","relation":true,"relationKind":"via"}
+            ],"viaPaths":{"teams":{"collection":"links","member":"team"}}}},"apis":{}}
+            """
+        let decoder = JSONDecoder()
+        let schema = try decoder.decode(LuxoSchema.self, from: Data(input.utf8))
+        let copy = try decoder.decode(LuxoSchema.self, from: JSONEncoder().encode(schema))
+        let model = try XCTUnwrap(copy.models["Account"])
+        XCTAssertNil(model.fields[0].relationKind)
+        XCTAssertEqual(model.fields[1].relationKind, .hasMany)
+        XCTAssertEqual(model.fields[2].relationKind, .via)
+        let path = try XCTUnwrap(model.viaPaths?["teams"])
+        XCTAssertEqual(path.collection, "links")
+        XCTAssertEqual(path.member, "team")
+    }
+
+    func testRelationMetadataCanBeConstructedWithoutOtherAnnotations() throws {
+        let field = LuxoField(
+            id: 3, name: "teams", type: "Model", typeName: "Team", nullable: false, isList: true, relation: true,
+            relationKind: .via)
+        let model = LuxoModel(
+            name: "Account", fields: [field], viaPaths: ["teams": LuxoViaPath(collection: "links", member: "team")])
+        XCTAssertEqual(model.fields.first?.relationKind, .via)
+        XCTAssertEqual(model.viaPaths?["teams"]?.member, "team")
+        let direct = LuxoModel(name: "Account", fields: [])
+        XCTAssertNil(direct.viaPaths)
+        for kind in ["hasOne", "belongsTo"] {
+            let data = try JSONEncoder().encode(kind)
+            XCTAssertEqual(try JSONDecoder().decode(LuxoRelationKind.self, from: data).rawValue, kind)
+        }
+    }
+
+    func testRelationSchemaRejectsMalformedMetadata() {
+        let field = #"{"id":3,"name":"teams","type":"Model","relationKind":"indirect"}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(LuxoField.self, from: Data(field.utf8)))
+        let model = #"{"name":"Account","fields":[],"viaPaths":{"teams":{"collection":"links"}}}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(LuxoModel.self, from: Data(model.utf8)))
+    }
+
     func testSchemaEnumValuesRejectNonStringMembers() throws {
         for value in ["null", "false", "true", "0", "7", "[]", "{}"] {
             XCTAssertThrowsError(
