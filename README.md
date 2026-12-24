@@ -630,11 +630,24 @@ to read an unselected field throws `SelectionError`.
 
 For a relation such as `teams: [Team] @via(memberships.team)`, select
 `teams{name}` directly. The server follows the relationship. Schema tools can
-inspect `model.viaPaths?["teams"]` and `field.relationKind == .via`.
+read the projection in `model.viaPaths?["teams"]` and inspect `field.relationKind`,
+`field.localKey`, `field.remoteKey`, and `field.targetModule` for each step.
+`model.module` identifies the model's module. Field annotations `field.module`
+and `field.foreignKey` describe extensions and federated relations. A decoded
+`LuxoSchema` preserves these properties, default page size, and API deprecation
+metadata when re-encoded. For example, changing a join from `teamId` to
+`otherTeamId` changes `localKey` even when the projection path stays the same.
+For release comparisons, keep the original Schema alongside `luxo.lock` and
+the source files. Re-encoding can change the file digest.
 
 声明 `teams: [Team] @via(memberships.team)` 后，客户端直接选择 `teams{name}`，
-服务端负责关联查询。需要展示关联路径的工具可以读取 `model.viaPaths?["teams"]`
-和 `field.relationKind == .via`。
+服务端负责关联查询。Schema 工具可以从 `model.viaPaths?["teams"]` 读取投影路径，
+并查看每一跳的 `field.relationKind`、`field.localKey`、`field.remoteKey` 和
+`field.targetModule`。`model.module` 表示模型所在模块，`field.module` 和
+`field.foreignKey` 描述扩展字段和联邦关联。`LuxoSchema` 重新编码时保留这些属性、
+默认页大小及 API 弃用元数据。例如关联从 `teamId` 改为 `otherTeamId` 时，
+即使投影路径不变，也能从 `localKey` 看出差异。重新编码可能改变文件摘要，
+发布比对时请将原始 Schema 与 `luxo.lock` 和源码一同保留。
 
 Regenerate clients to enforce JSON model/type list projections: every record,
 including pagination items and nested lists, must contain at least one schema
