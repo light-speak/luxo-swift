@@ -465,11 +465,28 @@ public struct LuxoSealedVariant: Codable, Sendable {
     public let id: Int
     public let name: String
     public let fields: [LuxoParam]
+    public let description: String?
+
+    init(id: Int, name: String, fields: [LuxoParam], description: String? = nil) {
+        self.id = id
+        self.name = name
+        self.fields = fields
+        self.description = description
+    }
 }
 
 public struct LuxoEnum: Codable, Sendable {
     public let name: String
     public let values: [String]
+    public let module: String?
+    public let description: String?
+
+    init(name: String, values: [String], module: String? = nil, description: String? = nil) {
+        self.name = name
+        self.values = values
+        self.module = module
+        self.description = description
+    }
 }
 
 public enum TypeUsage: String, Codable, Sendable {
@@ -481,29 +498,52 @@ public enum TypeUsage: String, Codable, Sendable {
 
 public struct LuxoTypeDecl: Codable, Sendable {
     public let name: String
+    public let module: String?
     public let usage: TypeUsage?
     public let fields: [LuxoField]
+    public let description: String?
+    public let directives: [String]?
 
     public init(name: String, usage: TypeUsage? = nil, fields: [LuxoField]) {
         self.name = name
+        self.module = nil
         self.usage = usage
         self.fields = fields
+        self.description = nil
+        self.directives = nil
     }
 }
 
 public struct LuxoModel: Codable, Sendable {
     public let name: String
+    public let module: String?
     public let usage: TypeUsage?
     public let fields: [LuxoField]
+    public let description: String?
+    public let directives: [String]?
     public let computedSources: [String: LuxoComputedSource]?
+    public let viaPaths: [String: LuxoViaPath]?
 
     public init(
-        name: String, usage: TypeUsage? = nil, fields: [LuxoField], computedSources: [String: LuxoComputedSource]? = nil
+        name: String, usage: TypeUsage? = nil, fields: [LuxoField],
+        computedSources: [String: LuxoComputedSource]? = nil, viaPaths: [String: LuxoViaPath]? = nil
+    ) {
+        self.init(
+            name: name, module: nil, usage: usage, fields: fields, computedSources: computedSources, viaPaths: viaPaths)
+    }
+
+    public init(
+        name: String, module: String?, usage: TypeUsage? = nil, fields: [LuxoField],
+        computedSources: [String: LuxoComputedSource]? = nil, viaPaths: [String: LuxoViaPath]? = nil
     ) {
         self.name = name
+        self.module = module
         self.usage = usage
         self.fields = fields
+        self.description = nil
+        self.directives = nil
         self.computedSources = computedSources
+        self.viaPaths = viaPaths
     }
 }
 
@@ -517,28 +557,179 @@ public struct LuxoComputedSource: Codable, Sendable {
     }
 }
 
+/// The direct collection and member relations behind a projected list.
+public struct LuxoViaPath: Codable, Sendable {
+    public let collection: String
+    public let member: String
+
+    public init(collection: String, member: String) {
+        self.collection = collection
+        self.member = member
+    }
+}
+
+public enum LuxoRelationKind: String, Codable, Sendable {
+    case belongsTo
+    case hasMany
+    case hasOne
+    case via
+}
+
 public struct LuxoField: Codable, Sendable {
     public let id: Int
     public let name: String
     public let type: String
-    public let typeName: String?
+    private let typeDetails: TypeDetails
     public let nullable: Bool?
     public let isList: Bool?
     public let relation: Bool?
+    public let relationKind: LuxoRelationKind?
     public let hasDefault: Bool?
+    public let computed: Bool?
+    public let primaryKey: Bool?
+
+    public var typeName: String? {
+        switch typeDetails {
+        case .name(let name), .annotated(let name, _), .related(let name, _, _): name
+        }
+    }
+
+    public var description: String? { annotations?.description }
+    public var directives: [String]? { annotations?.directives }
+    public var localKey: String? { relationMetadata?.localKey }
+    public var remoteKey: String? { relationMetadata?.remoteKey }
+    public var targetModule: String? { relationMetadata?.targetModule }
+
+    /// The module that contributed this field through an extension.
+    public var module: String? { relationMetadata?.module }
+
+    /// The field used to resolve a federated relation.
+    public var foreignKey: String? { relationMetadata?.foreignKey }
+
+    private struct RelationMetadata: Sendable {
+        let localKey: String?
+        let remoteKey: String?
+        let targetModule: String?
+        let module: String?
+        let foreignKey: String?
+
+        var isEmpty: Bool {
+            localKey == nil && remoteKey == nil && targetModule == nil && module == nil && foreignKey == nil
+        }
+    }
+
+    private struct Annotations: Sendable {
+        let description: String?
+        let directives: [String]?
+
+        var isEmpty: Bool { description == nil && directives == nil }
+    }
+
+    // Fields without annotations keep the type name inline. Documentation and directives need no join storage.
+    private enum TypeDetails: Sendable {
+        case name(String?)
+        indirect case annotated(String?, Annotations)
+        indirect case related(String?, Annotations, RelationMetadata)
+    }
+
+    private var annotations: Annotations? {
+        switch typeDetails {
+        case .name: nil
+        case .annotated(_, let annotations), .related(_, let annotations, _): annotations
+        }
+    }
+
+    private var relationMetadata: RelationMetadata? {
+        guard case .related(_, _, let metadata) = typeDetails else { return nil }
+        return metadata
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, type, typeName, nullable, isList, relation, relationKind, hasDefault
+        case computed, primaryKey, description, directives
+        case localKey, remoteKey, targetModule, module, foreignKey
+    }
 
     init(
         id: Int, name: String, type: String, typeName: String?, nullable: Bool?, isList: Bool?, relation: Bool?,
-        hasDefault: Bool? = nil
+        hasDefault: Bool? = nil, relationKind: LuxoRelationKind? = nil, localKey: String? = nil,
+        remoteKey: String? = nil, targetModule: String? = nil, module: String? = nil, foreignKey: String? = nil,
+        computed: Bool? = nil, primaryKey: Bool? = nil, description: String? = nil, directives: [String]? = nil
     ) {
         self.id = id
         self.name = name
         self.type = type
-        self.typeName = typeName
+        let metadata = RelationMetadata(
+            localKey: localKey, remoteKey: remoteKey, targetModule: targetModule, module: module, foreignKey: foreignKey
+        )
+        let annotations = Annotations(description: description, directives: directives)
+        if !metadata.isEmpty {
+            self.typeDetails = .related(typeName, annotations, metadata)
+        } else {
+            self.typeDetails = annotations.isEmpty ? .name(typeName) : .annotated(typeName, annotations)
+        }
         self.nullable = nullable
         self.isList = isList
         self.relation = relation
+        self.relationKind = relationKind
         self.hasDefault = hasDefault
+        self.computed = computed
+        self.primaryKey = primaryKey
+    }
+
+    public init(from decoder: any Swift.Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Most fields have none of these annotations. Only decode values for keys present on this field.
+        func annotation(_ key: CodingKeys) throws -> String? {
+            guard container.contains(key) else { return nil }
+            return try container.decodeIfPresent(String.self, forKey: key)
+        }
+        try self.init(
+            id: container.decode(Int.self, forKey: .id),
+            name: container.decode(String.self, forKey: .name),
+            type: container.decode(String.self, forKey: .type),
+            typeName: container.decodeIfPresent(String.self, forKey: .typeName),
+            nullable: container.decodeIfPresent(Bool.self, forKey: .nullable),
+            isList: container.decodeIfPresent(Bool.self, forKey: .isList),
+            relation: container.decodeIfPresent(Bool.self, forKey: .relation),
+            hasDefault: container.decodeIfPresent(Bool.self, forKey: .hasDefault),
+            relationKind: container.decodeIfPresent(LuxoRelationKind.self, forKey: .relationKind),
+            localKey: annotation(.localKey),
+            remoteKey: annotation(.remoteKey),
+            targetModule: annotation(.targetModule),
+            module: annotation(.module),
+            foreignKey: annotation(.foreignKey),
+            computed: container.decodeIfPresent(Bool.self, forKey: .computed),
+            primaryKey: container.decodeIfPresent(Bool.self, forKey: .primaryKey),
+            description: annotation(.description),
+            directives: container.contains(.directives)
+                ? container.decodeIfPresent([String].self, forKey: .directives) : nil)
+    }
+
+    public func encode(to encoder: any Swift.Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(type, forKey: .type)
+        try container.encodeIfPresent(typeName, forKey: .typeName)
+        try container.encodeIfPresent(nullable, forKey: .nullable)
+        try container.encodeIfPresent(isList, forKey: .isList)
+        try container.encodeIfPresent(relation, forKey: .relation)
+        try container.encodeIfPresent(relationKind, forKey: .relationKind)
+        try container.encodeIfPresent(hasDefault, forKey: .hasDefault)
+        try container.encodeIfPresent(computed, forKey: .computed)
+        try container.encodeIfPresent(primaryKey, forKey: .primaryKey)
+        if let annotations {
+            try container.encodeIfPresent(annotations.description, forKey: .description)
+            try container.encodeIfPresent(annotations.directives, forKey: .directives)
+        }
+        if let metadata = relationMetadata {
+            try container.encodeIfPresent(metadata.localKey, forKey: .localKey)
+            try container.encodeIfPresent(metadata.remoteKey, forKey: .remoteKey)
+            try container.encodeIfPresent(metadata.targetModule, forKey: .targetModule)
+            try container.encodeIfPresent(metadata.module, forKey: .module)
+            try container.encodeIfPresent(metadata.foreignKey, forKey: .foreignKey)
+        }
     }
 }
 
@@ -550,15 +741,20 @@ public struct LuxoAPI: Codable, Sendable {
     public let returnList: Bool?
     public let returnNullable: Bool?
     public let paginated: Bool?
+    public let defaultPageSize: Int?
     public let stream: Bool?
     public let params: [LuxoParam]?
     public let isInternal: Bool?
     public let query: LuxoQueryCapabilities?
+    public let deprecated: Bool?
+    public let deprecatedReason: String?
+    public let description: String?
+    public let directives: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, module, returnType, returnList, returnNullable, paginated, stream, params
+        case id, name, module, returnType, returnList, returnNullable, paginated, defaultPageSize, stream, params
         case isInternal = "internal"
-        case query
+        case query, deprecated, deprecatedReason, description, directives
     }
 
     public init(
@@ -574,10 +770,15 @@ public struct LuxoAPI: Codable, Sendable {
         self.returnList = returnList
         self.returnNullable = returnNullable
         self.paginated = paginated
+        self.defaultPageSize = nil
         self.stream = stream
         self.params = params
         self.isInternal = isInternal
         self.query = query
+        self.deprecated = nil
+        self.deprecatedReason = nil
+        self.description = nil
+        self.directives = nil
     }
 }
 

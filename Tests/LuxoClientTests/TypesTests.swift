@@ -2,6 +2,290 @@ import XCTest
 @testable import LuxoClient
 
 final class TypesTests: XCTestCase {
+    func testCompilerRelationKeyChangeSurvivesSchemaRoundTrip() throws {
+        let fixture = try XCTUnwrap(
+            Bundle.module.url(forResource: "GoRelationSchema", withExtension: "json", subdirectory: "Fixtures"))
+        let original = try String(contentsOf: fixture, encoding: .utf8)
+        let changed = original.replacingOccurrences(of: #""localKey":"teamId""#, with: #""localKey":"otherTeamId""#)
+        XCTAssertNotEqual(original, changed)
+        let decoder = JSONDecoder()
+        let base = try decoder.decode(LuxoSchema.self, from: Data(original.utf8))
+        let updated = try decoder.decode(LuxoSchema.self, from: Data(changed.utf8))
+        let account = try XCTUnwrap(base.models["Account"])
+        let memberships = try XCTUnwrap(account.fields.first { $0.name == "memberships" })
+        XCTAssertEqual(account.module, "club")
+        XCTAssertEqual(account.viaPaths?["teams"]?.collection, "memberships")
+        XCTAssertEqual(account.viaPaths?["teams"]?.member, "team")
+        XCTAssertEqual(memberships.relationKind, .hasMany)
+        XCTAssertEqual(memberships.localKey, "id")
+        XCTAssertEqual(memberships.remoteKey, "accountId")
+        XCTAssertEqual(memberships.targetModule, "club")
+        XCTAssertNil(memberships.foreignKey)
+        XCTAssertEqual(base.models["Membership"]?.fields.first { $0.name == "team" }?.localKey, "teamId")
+        XCTAssertEqual(updated.models["Membership"]?.fields.first { $0.name == "team" }?.localKey, "otherTeamId")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let roundTrip = try encoder.encode(base)
+        let updatedRoundTrip = try encoder.encode(updated)
+        try assertSameSchemaJSON(roundTrip, Data(original.utf8))
+        try assertSameSchemaJSON(updatedRoundTrip, Data(changed.utf8))
+        XCTAssertNotEqual(roundTrip, updatedRoundTrip)
+        XCTAssertEqual(
+            String(decoding: roundTrip, as: UTF8.self).replacingOccurrences(
+                of: #""localKey":"teamId""#, with: #""localKey":"otherTeamId""#),
+            String(decoding: updatedRoundTrip, as: UTF8.self))
+
+        let generator = try LuxoCodegen(endpoint: "http://localhost:4000/luvia", introspectionKey: "test")
+        XCTAssertEqual(generator.generateSchema(base), generator.generateSchema(updated))
+        XCTAssertEqual(generator.generateModels(base), generator.generateModels(updated))
+        XCTAssertEqual(generator.generateDecoders(base), generator.generateDecoders(updated))
+        XCTAssertEqual(generator.generateClient(base), generator.generateClient(updated))
+        XCTAssertEqual(
+            try generator.generateSelectionManifest(base, module: "Generated"),
+            try generator.generateSelectionManifest(updated, module: "Generated"))
+    }
+
+    func testCompletePublicSchemaMetadataRoundTrip() throws {
+        let raw = #"""
+            {
+              "models": {
+                "Account": {
+                  "name": "Account", "module": "accounts", "usage": "output",
+                  "description": "Account information", "directives": ["noTime"],
+                  "fields": [
+                    {"id": 1, "name": "id", "type": "Int", "typeName": "Int",
+                     "primaryKey": true, "description": "Account number", "directives": ["id"]},
+                    {"id": 2, "name": "memberCount", "type": "Int", "computed": true,
+                     "description": "Active members", "directives": ["select"]},
+                    {"id": 3, "name": "firstMember", "type": "Model", "typeName": "Member", "relation": true,
+                     "relationKind": "hasOne", "localKey": "id", "remoteKey": "accountId", "targetModule": "members",
+                     "module": "extension", "foreignKey": "accountId", "description": "First member", "directives": ["by"]},
+                    {"id": 4, "name": "status", "type": "Enum", "typeName": "Status", "hasDefault": true}
+                  ],
+                  "computedSources": {"memberCount": {"model": "Member", "module": "members"}}
+                }
+              },
+              "types": {
+                "Search": {
+                  "name": "Search", "module": "accounts", "usage": "input",
+                  "description": "Search options", "directives": ["doc"],
+                  "fields": [{"id": 1, "name": "name", "type": "String", "nullable": true, "description": "Optional name"}]
+                }
+              },
+              "enums": {
+                "Status": {"name": "Status", "module": "accounts", "values": ["ACTIVE", "CLOSED"], "description": "Account status"}
+              },
+              "sealeds": {
+                "Outcome": {
+                  "name": "Outcome", "module": "accounts", "usage": "inputOutput", "description": "Search result",
+                  "variants": [
+                    {"id": 1, "name": "Found", "description": "Matched accounts", "fields": [
+                      {"id": 1, "name": "items", "type": "Model", "typeName": "Account", "isList": true,
+                       "nullable": true, "hasDefault": true, "description": "Selected accounts"}
+                    ]},
+                    {"id": 2, "name": "Empty", "fields": []}
+                  ]
+                }
+              },
+              "apis": {
+                "read": {
+                  "id": 1, "name": "read", "module": "accounts", "internal": false,
+                  "returnType": "Account", "returnList": true, "returnNullable": true, "paginated": true,
+                  "defaultPageSize": 25, "deprecated": true, "deprecatedReason": "Use search instead",
+                  "description": "Read accounts", "directives": ["page", "deprecated"],
+                  "params": [{"id": 1, "name": "filter", "type": "Model", "typeName": "Search", "description": "Search input"}],
+                  "query": {"filters": [{"field": "id", "type": "Int", "operators": ["eq", "gte"]}], "sorters": ["id"]}
+                },
+                "watch": {"id": 2, "name": "watch", "module": "accounts", "internal": false, "stream": true}
+              }
+            }
+            """#
+        let data = Data(raw.utf8)
+        let schema = try JSONDecoder().decode(LuxoSchema.self, from: data)
+        try assertSameSchemaJSON(JSONEncoder().encode(schema), data)
+        let account = try XCTUnwrap(schema.models["Account"])
+        XCTAssertEqual(account.fields[0].primaryKey, true)
+        XCTAssertEqual(account.fields[0].description, "Account number")
+        XCTAssertEqual(account.fields[0].directives, ["id"])
+        XCTAssertEqual(account.fields[1].computed, true)
+        XCTAssertEqual(account.fields[2].description, "First member")
+        XCTAssertEqual(account.fields[2].directives, ["by"])
+        XCTAssertNil(account.fields[3].description)
+        XCTAssertNil(account.fields[3].directives)
+        XCTAssertEqual(schema.apis["read"]?.defaultPageSize, 25)
+        XCTAssertEqual(schema.apis["read"]?.deprecated, true)
+        XCTAssertEqual(schema.apis["read"]?.deprecatedReason, "Use search instead")
+
+        let fixtures = ["GenericMonomorphic", "GoSealedSchema"]
+        for fixture in fixtures {
+            let url = try XCTUnwrap(
+                Bundle.module.url(forResource: fixture, withExtension: "json", subdirectory: "Fixtures"))
+            let goSchema = try Data(contentsOf: url)
+            let decoded = try JSONDecoder().decode(LuxoSchema.self, from: goSchema)
+            try assertSameSchemaJSON(JSONEncoder().encode(decoded), goSchema)
+        }
+    }
+
+    func testProgrammaticSchemaMetadataConstructors() throws {
+        let empty = LuxoSealedVariant(id: 2, name: "Empty", fields: [])
+        try assertSameSchemaJSON(JSONEncoder().encode(empty), Data(#"{"id":2,"name":"Empty","fields":[]}"#.utf8))
+        let source = LuxoComputedSource(model: "Member", module: "members")
+        try assertSameSchemaJSON(JSONEncoder().encode(source), Data(#"{"model":"Member","module":"members"}"#.utf8))
+    }
+
+    private func assertSameSchemaJSON(
+        _ actual: Data, _ expected: Data, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        func canonical(_ data: Data) throws -> String {
+            let object = try JSONSerialization.jsonObject(with: data)
+            return String(
+                decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), as: UTF8.self)
+        }
+        XCTAssertEqual(try canonical(actual), try canonical(expected), file: file, line: line)
+    }
+
+    func testPublicFieldMetadataRejectsMalformedValues() {
+        let members = [
+            ("computed", #""true""#),
+            ("primaryKey", "0"),
+            ("description", "false"),
+            ("directives", #"["id",true]"#),
+        ]
+        for (name, value) in members {
+            let input = #"{"id":1,"name":"id","type":"Int","\#(name)":\#(value)}"#
+            XCTAssertThrowsError(try JSONDecoder().decode(LuxoField.self, from: Data(input.utf8)), name)
+        }
+    }
+
+    func testRelationSchemaPreservesModuleAndFederatedKeys() throws {
+        let decoder = JSONDecoder()
+        let raw = #"""
+            {"name":"Account","module":"accounts","fields":[
+              {"id":1,"name":"profile","type":"Model","typeName":"Profile","relation":true,"relationKind":"hasOne",
+               "localKey":"id","remoteKey":"accountId","targetModule":"profiles","module":"extensions","foreignKey":"accountId"},
+              {"id":2,"name":"displayName","type":"String","module":"extensions"},
+              {"id":3,"name":"username","type":"String","module":null,"foreignKey":null,"localKey":null,"remoteKey":null,"targetModule":null},
+              {"id":4,"name":"suffix","type":"String","module":""}
+            ]}
+            """#
+        let model = try decoder.decode(LuxoModel.self, from: Data(raw.utf8))
+        XCTAssertEqual(model.fields[0].typeName, "Profile")
+        XCTAssertEqual(model.fields[0].foreignKey, "accountId")
+        XCTAssertEqual(model.fields[1].module, "extensions")
+        XCTAssertNil(model.fields[2].module)
+        let data = try JSONEncoder().encode(model)
+        let actual = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(actual["module"] as? String, "accounts")
+        let fields = try XCTUnwrap(actual["fields"] as? [[String: Any]])
+        let keys = ["localKey", "remoteKey", "targetModule", "module", "foreignKey"]
+        XCTAssertEqual(
+            keys.map { fields[0][$0] as? String }, ["id", "accountId", "profiles", "extensions", "accountId"])
+        XCTAssertEqual(fields[0]["relationKind"] as? String, "hasOne")
+        XCTAssertEqual(fields[1]["module"] as? String, "extensions")
+        XCTAssertTrue(keys.allSatisfy { fields[2][$0] == nil })
+        XCTAssertEqual(fields[3]["module"] as? String, "")
+
+        let plain = try decoder.decode(LuxoModel.self, from: Data(#"{"name":"Plain","fields":[],"module":null}"#.utf8))
+        let plainObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(plain)) as? [String: Any])
+        XCTAssertNil(plainObject["module"])
+    }
+
+    func testEachRelationMetadataKeyCanAppearIndependently() throws {
+        for type in ["Model", "Int", "Sealed"] {
+            for key in ["localKey", "remoteKey", "targetModule", "module", "foreignKey"] {
+                let input = #"{"id":3,"name":"value","type":"\#(type)","\#(key)":"catalog"}"#
+                let field = try JSONDecoder().decode(LuxoField.self, from: Data(input.utf8))
+                let data = try JSONEncoder().encode(field)
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                XCTAssertEqual(object[key] as? String, "catalog", "\(type).\(key)")
+                XCTAssertEqual(object.count, 4)
+            }
+        }
+    }
+
+    func testFieldMetadataIsScopedToItsOwnObject() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let nested = #"""
+            "types":{"Search":{"name":"Search","fields":[
+              {"name":"team","type":"Int","id":1,"extra":{"localKey":"nested","module":"nested"}}
+            ]}}
+            """#
+        let fields = [
+            #""localKey":"teamId","module":"clubs","id":1,"name":"team","type":"Model""#,
+            #""id":1,"name":"team","type":"Model","module":"clubs","localKey":"teamId""#,
+        ]
+        var output: [Data] = []
+        for field in fields {
+            let model = #""models":{"League":{"name":"League","fields":[{\#(field)}]}}"#
+            for declarations in ["\(nested),\(model)", "\(model),\(nested)"] {
+                let input = Data(#"{\#(declarations),"apis":{}}"#.utf8)
+                let schema = try decoder.decode(LuxoSchema.self, from: input)
+                XCTAssertEqual(schema.models["League"]?.fields.first?.localKey, "teamId")
+                XCTAssertEqual(schema.models["League"]?.fields.first?.module, "clubs")
+                XCTAssertNil(schema.types?["Search"]?.fields.first?.localKey)
+                XCTAssertNil(schema.types?["Search"]?.fields.first?.module)
+                output.append(try encoder.encode(schema))
+            }
+        }
+        XCTAssertEqual(Set(output).count, 1)
+    }
+
+    func testRelationSchemaRejectsNonStringJoinMetadata() {
+        let decoder = JSONDecoder()
+        for key in ["localKey", "remoteKey", "targetModule", "module", "foreignKey"] {
+            let input = #"{"id":3,"name":"team","type":"Model","\#(key)":false}"#
+            XCTAssertThrowsError(try decoder.decode(LuxoField.self, from: Data(input.utf8)), key)
+        }
+        let model = #"{"name":"Account","fields":[],"module":false}"#
+        XCTAssertThrowsError(try decoder.decode(LuxoModel.self, from: Data(model.utf8)))
+    }
+
+    func testViaMetadataSurvivesSchemaRoundTrip() throws {
+        let input = """
+            {"models":{"Account":{"name":"Account","fields":[
+              {"id":1,"name":"id","type":"Int"},
+              {"id":2,"name":"links","type":"Model","relation":true,"relationKind":"hasMany"},
+              {"id":3,"name":"teams","type":"Model","relation":true,"relationKind":"via"}
+            ],"viaPaths":{"teams":{"collection":"links","member":"team"}}}},"apis":{}}
+            """
+        let decoder = JSONDecoder()
+        let schema = try decoder.decode(LuxoSchema.self, from: Data(input.utf8))
+        let copy = try decoder.decode(LuxoSchema.self, from: JSONEncoder().encode(schema))
+        let model = try XCTUnwrap(copy.models["Account"])
+        XCTAssertNil(model.fields[0].relationKind)
+        XCTAssertEqual(model.fields[1].relationKind, .hasMany)
+        XCTAssertEqual(model.fields[2].relationKind, .via)
+        let path = try XCTUnwrap(model.viaPaths?["teams"])
+        XCTAssertEqual(path.collection, "links")
+        XCTAssertEqual(path.member, "team")
+    }
+
+    func testRelationMetadataCanBeConstructedWithoutOtherAnnotations() throws {
+        let field = LuxoField(
+            id: 3, name: "teams", type: "Model", typeName: "Team", nullable: false, isList: true, relation: true,
+            relationKind: .via)
+        let model = LuxoModel(
+            name: "Account", fields: [field], viaPaths: ["teams": LuxoViaPath(collection: "links", member: "team")])
+        XCTAssertEqual(model.fields.first?.relationKind, .via)
+        XCTAssertEqual(model.viaPaths?["teams"]?.member, "team")
+        let direct = LuxoModel(name: "Account", fields: [])
+        XCTAssertNil(direct.viaPaths)
+        for kind in ["hasOne", "belongsTo"] {
+            let data = try JSONEncoder().encode(kind)
+            XCTAssertEqual(try JSONDecoder().decode(LuxoRelationKind.self, from: data).rawValue, kind)
+        }
+    }
+
+    func testRelationSchemaRejectsMalformedMetadata() {
+        let field = #"{"id":3,"name":"teams","type":"Model","relationKind":"indirect"}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(LuxoField.self, from: Data(field.utf8)))
+        let model = #"{"name":"Account","fields":[],"viaPaths":{"teams":{"collection":"links"}}}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(LuxoModel.self, from: Data(model.utf8)))
+    }
+
     func testSchemaEnumValuesRejectNonStringMembers() throws {
         for value in ["null", "false", "true", "0", "7", "[]", "{}"] {
             XCTAssertThrowsError(
