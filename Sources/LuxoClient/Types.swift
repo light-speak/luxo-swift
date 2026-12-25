@@ -89,12 +89,12 @@ public enum JSONValue: Codable, Sendable, Equatable {
     case object([String: JSONValue])
 
     public static func parse(_ data: Data) throws -> JSONValue {
-        try JSONValue(JSONReader.decode(data))
+        try JSONReader.readDocument(data) { try $0.jsonValue() }
     }
 
     /// Binary JSON fields do not permit a document encoding marker.
     public static func parseBinary(_ data: Data) throws -> JSONValue {
-        try JSONValue(JSONReader.decode(data, allowDocumentBOM: false))
+        try JSONReader.readDocument(data, allowDocumentBOM: false) { try $0.jsonValue() }
     }
 
     public func jsonData() throws -> Data { try LuxoValue.checkedJSON(self).jsonData() }

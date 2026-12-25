@@ -60,13 +60,32 @@ struct JSONTreeDecoder: Swift.Decoder {
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
-        guard case .object(let values) = value else { throw mismatch([String: LuxoValue].self) }
+        let values: [String: LuxoValue]
+        switch value {
+        case .object(let object): values = object
+        case .json(.object(let object)): values = object.mapValues(Self.childValue)
+        default: throw mismatch([String: LuxoValue].self)
+        }
         return KeyedDecodingContainer(JSONKeyedContainer<Key>(decoder: self, values: values))
     }
 
     func unkeyedContainer() throws -> any UnkeyedDecodingContainer {
-        guard case .array(let values) = value else { throw mismatch([LuxoValue].self) }
+        let values: [LuxoValue]
+        switch value {
+        case .array(let array): values = array
+        case .json(.array(let array)): values = array.map(Self.childValue)
+        default: throw mismatch([LuxoValue].self)
+        }
         return JSONArrayContainer(decoder: self, values: values)
+    }
+
+    // A handwritten Decodable can open a JSON field as a typed container.
+    // Expose only this level and leave each child container intact.
+    private static func childValue(_ value: JSONValue) -> LuxoValue {
+        switch value {
+        case .array, .object: return .json(value)
+        default: return LuxoValue(value)
+        }
     }
 
     func singleValueContainer() throws -> any SingleValueDecodingContainer { JSONSingleContainer(decoder: self) }

@@ -130,8 +130,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Test transport concurrency
-        run: swift test --sanitize=thread --filter 'TransportTests|WebSocketSubscriptionTests|WebSocketTerminalTests|WebSocketRecoveryTests|WebSocketDrainTests'
+      - name: Test transport concurrency and deeply nested async decoding
+        run: >-
+          swift test --sanitize=thread
+          --filter 'TransportTests|WebSocketSubscriptionTests|WebSocketTerminalTests|WebSocketRecoveryTests|WebSocketDrainTests|JSONCodableTests/testAsync|JSONCodableTests/testNoSchemaHTTPReturnsModelBytesForTypedCodableValidation'
 
       - uses: actions/setup-go@v7
         with:
