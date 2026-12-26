@@ -111,26 +111,26 @@ Pass these to the generated API's `filters` / `sorters` arguments. Int filters u
 | Build path | Compiler requirement |
 | --- | --- |
 | SDK runtime with explicit `select:` / SDK 运行库与显式选字段 | Swift 6.3+ (Swift 6 language mode), iOS 15+ or macOS 13+ |
-| Automatic selection in Beta.2 and this checkout / Beta.2 与当前源码的自动推断 | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)` |
-| Additional build in this checkout / 当前源码新增支持 | `Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)` |
+| Automatic selection in Beta.2 and Beta.3 / Beta.2 与 Beta.3 的自动推断 | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)` |
+| Automatic selection from Beta.3 / Beta.3 新增支持的自动推断 | `Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)` |
 
 Check `compilerVersion` in `swiftc -print-target-info` before using [automatic selection](#call-site-field-selection).
 The complete string must match. The analyzer reads the compiler's type-checked AST, which can change
-between builds. The Beta.2 pin below supports automatic selection on the 6.3.3 build only.
+between builds. Beta.3 accepts either build in the table. Beta.2 accepts only the 6.3.3 build.
 On other compatible toolchains, build normally and pass `select:` explicitly.
 
 自动推断依赖编译器的类型检查结果。请用 `swiftc -print-target-info` 核对 `compilerVersion` 全文，
-包括构建号。下方安装示例固定的 Beta.2 只支持表中 6.3.3 的自动推断。其他兼容工具链可常规构建，
+包括构建号。Beta.3 支持表中的两个构建版本，Beta.2 仅支持表中的 6.3.3。其他兼容工具链可常规构建，
 调用生成的客户端时显式传入 `select:`。
 
 ### Swift Package Manager
 
-Pin the SDK to a published release.
+Match the SDK version to your Luxo compiler. Check the [release tags](https://github.com/light-speak/luxo-swift/tags) before using the version below.
 
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/light-speak/luxo-swift.git", exact: "1.0.0-beta.2")
+    .package(url: "https://github.com/light-speak/luxo-swift.git", exact: "1.0.0-beta.3")
 ]
 
 // Target
