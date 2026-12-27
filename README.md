@@ -591,14 +591,26 @@ signed distribution and the complete iOS orchestration remain separate checks.
 
 ### Code Generation
 
-Generate typed client from schema introspection:
+Run this example in a local Swift command-line target. The Luxo Quick Start
+service listens on port `8080`. If you change `APP_PORT`, update the endpoint.
+Set a nonempty `INTROSPECTION_KEY` before starting the service and export the
+same value in the generator's shell. Disable introspection after generation
+and keep the key out of the app.
+
+在本地 Swift 命令行目标中运行这个示例。服务端默认端口是 `8080`，修改 `APP_PORT` 后同步修改示例地址。
+启动服务前设置非空的 `INTROSPECTION_KEY`，在运行生成器的终端导出同一个值。
+生成完成后关闭内省，不要把密钥打进应用。
 
 ```swift
+import Foundation
 import LuxoClient
 
+guard let key = ProcessInfo.processInfo.environment["INTROSPECTION_KEY"], !key.isEmpty else {
+    throw LuxoError(code: 0, message: "Set INTROSPECTION_KEY before generating the client.", name: "ConfigError")
+}
 let codegen = try LuxoCodegen(
-    endpoint: "http://localhost:4000/luvia",
-    introspectionKey: "YOUR_KEY"
+    endpoint: "http://localhost:8080/luvia",
+    introspectionKey: key
 )
 try await codegen.generate(outputDir: "Sources/YourApp/Luxo", packageName: "YourApp")
 ```
