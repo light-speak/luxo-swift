@@ -113,7 +113,7 @@ let filters = [LuxoQuery_listUsers.count_eq(9007199254740993)]
 let sorters = [LuxoQuery_listUsers.count_desc()]
 ```
 
-Pass these to the generated API's `filters` / `sorters` arguments. Int filters use `Int64` without conversion through platform `Int`. Helpers cover only advertised fields and operators and perform no runtime Schema lookup. Dynamic controls remain available; server validation remains mandatory.
+Pass these to the generated `filters` and `sorters` arguments. The SDK generates each argument independently, only when the API advertises it in the Schema. A paginated API may support neither. Int filters use `Int64` without conversion through platform `Int`. The helpers require no runtime Schema lookup. The server also checks dynamic requests and rejects unsupported filters or sort keys.
 
 ## Install
 
@@ -504,10 +504,10 @@ Ordinary `swift build` does not run selection inference: use the plugin or provi
 explicit selections yourself.
 
 ```swift
-let first = try await client.getUser()
+let first = try await client.getUser(id: 1)
 print(try first.id.requireValue())       // This call selects "id".
-let second = try await client.getUser()
-print(try second.name.requireValue())    // This call selects "name", not "id,name".
+let second = try await client.getUser(id: 1)
+print(try second.name.requireValue())    // This call selects only "name".
 ```
 
 The generator emits `LuxoSelection.json`. Its module name must match the Swift

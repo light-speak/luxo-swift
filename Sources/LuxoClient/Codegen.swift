@@ -683,28 +683,15 @@ public final class LuxoCodegen {
                 || schema.sealeds?[returnType]?.variants.isEmpty == false
 
             // Build params — page/pageSize always optional for list APIs
-            let isPaginated = api.paginated ?? false
-            let paginationNames: Set<String> = ["page", "pageSize"]
-            var paramList = ""
-            var paramSetup = ""
-            if let params = api.params, !params.isEmpty {
-                let parts = params.map { p in
-                    let forceOptional = isPaginated && paginationNames.contains(p.name)
-                    let nullable = p.nullable ?? false
-                    let hasDefault = p.hasDefault ?? false
-                    let type = resolveParamType(p, schema: schema, usages: usages, nullable: false)
-                    if nullable && hasDefault {
-                        return "\(p.name): LuxoOptional<\(type)> = .absent"
-                    }
-                    if forceOptional || hasDefault {
-                        return "\(p.name): \(type)? = nil"
-                    }
-                    return "\(p.name): \(type)\(nullable ? "?" : "")"
-                }
-                paramList = parts.joined(separator: ", ")
-                paramSetup = "        var callParams: [String: LuxoValue] = [:]\n"
+            let controls = SwiftRequestCodegen.QueryControls.forAPI(api)
+            let signature = SwiftRequestCodegen.signature(api, selection: hasStructuredReturn, controls: controls) {
+                self.resolveParamType($0, schema: schema, usages: usages, nullable: false)
+            }
+            var paramList = signature.parameters
+            var paramSetup =
+                signature.fields.isEmpty && controls == nil ? "" : "        var callParams: [String: LuxoValue] = [:]\n"
+            if let params = api.params {
                 for p in params {
-                    let forceOptional = isPaginated && paginationNames.contains(p.name)
                     let nullable = p.nullable ?? false
                     let hasDefault = p.hasDefault ?? false
                     if nullable && hasDefault {
@@ -715,7 +702,7 @@ public final class LuxoCodegen {
                         paramSetup +=
                             "            if let value { callParams[\"\(p.name)\"] = \(value) } else { callParams[\"\(p.name)\"] = .null }\n"
                         paramSetup += "        }\n"
-                    } else if forceOptional || hasDefault {
+                    } else if SwiftRequestCodegen.optional(api, p) {
                         let value = transportValueExpression(p, value: p.name, schema: schema)
                         paramSetup +=
                             "        if let \(p.name) { callParams[\"\(p.name)\"] = \(value) }\n"
@@ -731,35 +718,17 @@ public final class LuxoCodegen {
                 }
             }
             if hasStructuredReturn {
-                if !paramList.isEmpty { paramList += ", " }
-                paramList += "select: String? = nil, selectionPlan: PreparedSelection? = nil"
-                if paramSetup.isEmpty {
-                    paramSetup = "        var callParams: [String: LuxoValue] = [:]\n"
-                }
                 paramSetup += "        if let select { callParams[\"$select\"] = .string(select) }\n"
             }
-            if isPaginated {
-                if !paramList.isEmpty { paramList += ", " }
-                paramList += "filters: [LuxoFilter]? = nil, sorters: [LuxoSorter]? = nil"
-                if paramSetup.isEmpty {
-                    paramSetup = "        var callParams: [String: LuxoValue] = [:]\n"
-                }
-                paramSetup +=
-                    "        if let filters { callParams[\"$filters\"] = .array(filters.map(\\.transportValue)) }\n"
-                paramSetup +=
-                    "        if let sorters { callParams[\"$sorters\"] = .array(sorters.map(\\.transportValue)) }\n"
-            }
-
             if hasStructuredReturn {
                 let method =
                     api.stream == true
                     ? "subscribe" + api.name.prefix(1).uppercased() + api.name.dropFirst() : api.name
                 out += SwiftRequestCodegen.selectionFactory(api: api.name, method: method)
             }
-            let request = SwiftRequestCodegen.invocation(api, selection: hasStructuredReturn)
+            let request = signature.invocation
             requests += SwiftRequestCodegen.generate(
-                api, selection: hasStructuredReturn,
-                type: { self.resolveParamType($0, schema: schema, usages: usages, nullable: false) },
+                api, selection: hasStructuredReturn, controls: controls, stored: signature.fields,
                 jsonSetup: paramSetup,
                 scalar: {
                     self.generateInputBinaryScalar($0, value: $1, schema: schema, indent: "        ", depth: "0")

@@ -35,6 +35,107 @@ final class CodegenTests: XCTestCase {
             ).filter { $0.lastPathComponent.hasSuffix(".swift.o") }.map(\.path)
         }
 
+        func testGeneratedRequestsExposeOnlySupportedQueryControls() throws {
+            let pages: [(String, LuxoQueryCapabilities?)] = [
+                ("listScoped", nil),
+                ("listEmpty", .init(filters: [], sorters: [])),
+                ("listFiltered", .init(filters: [.init(field: "id", type: "Int", operators: ["eq"])], sorters: [])),
+                ("listSorted", .init(sorters: ["id"])),
+                (
+                    "listControlled",
+                    .init(filters: [.init(field: "id", type: "Int", operators: ["eq"])], sorters: ["id"])
+                ),
+            ]
+            let paging = [
+                LuxoParam(
+                    id: 2, name: "page", type: "Int", typeName: nil, nullable: false, hasDefault: false, isList: false),
+                LuxoParam(
+                    id: 3, name: "pageSize", type: "Int", typeName: nil, nullable: false, hasDefault: false,
+                    isList: false),
+            ]
+            var apis = Dictionary(
+                uniqueKeysWithValues: pages.enumerated().map { index, page in
+                    (
+                        page.0,
+                        LuxoAPI(
+                            id: index + 1, name: page.0, module: "ship", returnType: "Parcel",
+                            returnList: true, paginated: true, params: paging, query: page.1)
+                    )
+                })
+            apis["updateParcel"] = LuxoAPI(
+                id: 6, name: "updateParcel", module: "ship", returnType: "Parcel",
+                params: [
+                    .init(
+                        id: 1, name: "id", type: "Int", typeName: nil, nullable: false, hasDefault: false, isList: false
+                    ),
+                    .init(
+                        id: 4, name: "sorters", type: "String", typeName: nil, nullable: false, hasDefault: false,
+                        isList: false),
+                ])
+            let parcel = LuxoModel(
+                name: "Parcel",
+                fields: [
+                    .init(
+                        id: 1, name: "id", type: "Int", typeName: nil, nullable: false, isList: false, relation: false)
+                ])
+            let schema = LuxoSchema(models: ["Parcel": parcel], apis: apis, enums: nil, types: nil)
+            let generator = try makeCodegen()
+            let requests = """
+
+                extension LuxoGeneratedClient {
+                    static func checkSignatures(_ client: LuxoGeneratedClient) {
+                        typealias PageCall = (Int?, Int?, String?, PreparedSelection?) async throws -> Page<Parcel>
+                        let _: PageCall = client.listScoped
+                        let _: PageCall = client.listEmpty
+                        let _: (Int?, Int?, String?, PreparedSelection?, [LuxoFilter]?) async throws -> Page<Parcel> = client.listFiltered
+                        let _: (Int?, Int?, String?, PreparedSelection?, [LuxoSorter]?) async throws -> Page<Parcel> = client.listSorted
+                        let _: (Int?, Int?, String?, PreparedSelection?, [LuxoFilter]?, [LuxoSorter]?) async throws -> Page<Parcel> = client.listControlled
+                        let _: (Int, String, String?, PreparedSelection?) async throws -> Parcel = client.updateParcel
+                    }
+
+                    static func requests() -> [(String, any GeneratedRequest, [String: LuxoValue])] {
+                        let filter = LuxoQuery_listFiltered.id_eq(9_007_199_254_740_993)
+                        let sorter = LuxoQuery_listSorted.id_desc()
+                        return [
+                            ("listScoped", _listScopedRequest(values: .init(page: 2, pageSize: 5, select: "id", selectionPlan: nil)),
+                                ["page": .int(2), "pageSize": .int(5), "$select": .string("id")]),
+                            ("listEmpty", _listEmptyRequest(values: .init(page: nil, pageSize: nil, select: "id", selectionPlan: nil)),
+                                ["$select": .string("id")]),
+                            ("listFiltered", _listFilteredRequest(values: .init(page: nil, pageSize: nil, select: "id", selectionPlan: nil, filters: [filter])),
+                                ["$select": .string("id"), "$filters": .array([filter.transportValue])]),
+                            ("listSorted", _listSortedRequest(values: .init(page: nil, pageSize: nil, select: "id", selectionPlan: nil, sorters: [sorter])),
+                                ["$select": .string("id"), "$sorters": .array([sorter.transportValue])]),
+                            ("listControlled", _listControlledRequest(values: .init(page: nil, pageSize: nil, select: "id", selectionPlan: nil, filters: [filter], sorters: [sorter])),
+                                ["$select": .string("id"), "$filters": .array([filter.transportValue]), "$sorters": .array([sorter.transportValue])]),
+                            ("updateParcel", _updateParcelRequest(values: .init(id: 7, sorters: "manual", select: "id", selectionPlan: nil)),
+                                ["id": .int(7), "sorters": .string("manual"), "$select": .string("id")]),
+                        ]
+                    }
+                }
+                """
+            try runGeneratedConsumer([
+                "Models.swift": generator.generateModels(schema), "Decoders.swift": generator.generateDecoders(schema),
+                "Schema.swift": generator.generateSchema(schema),
+                "Client.swift": generator.generateClient(schema) + requests,
+                "Queries.swift": try SwiftQueryCodegen.generate(schema),
+                "Main.swift": """
+                @testable import LuxoClient
+                @main struct Main {
+                    static func main() throws {
+                        for (name, request, expected) in LuxoGeneratedClient.requests() {
+                            let schema = LUXO_SCHEMA[name]!
+                            let actualJSON = try request.toJSONParameters()
+                            precondition(actualJSON == expected, name)
+                            let actualBinary = try LuxoBinaryProtocol.encodeRequest(schema: schema, request: request)
+                            let expectedBinary = try LuxoBinaryProtocol.encodeRequest(schema: schema, params: expected)
+                            precondition(actualBinary == expectedBinary, name)
+                        }
+                    }
+                }
+                """,
+            ])
+        }
+
         func testGeneratedTypeMetadataIsValidSwiftSource() throws {
             let document = #"""
                 {"models":{"Item":{"name":"Item","fields":[{"id":1,"name":"label","type":"String","typeName":"writer's \"edition\".txt"}]}},
@@ -44,7 +145,7 @@ final class CodegenTests: XCTestCase {
             try schema.validateIDs()
             try SwiftEnumCodegen.validate(schema)
             let generator = try makeCodegen()
-            try runNullableJSONConsumer([
+            try runGeneratedConsumer([
                 "Schema.swift": generator.generateSchema(schema),
                 "Main.swift": """
                 import LuxoClient
@@ -83,7 +184,7 @@ final class CodegenTests: XCTestCase {
                         }
                     }
                     """
-            try runNullableJSONConsumer([
+            try runGeneratedConsumer([
                 "Models.swift": generator.generateModels(schema), "Decoders.swift": generator.generateDecoders(schema),
                 "Schema.swift": generator.generateSchema(schema), "Client.swift": client,
                 "Main.swift": """
@@ -158,7 +259,7 @@ final class CodegenTests: XCTestCase {
                         }
                     }
                     """
-            try runNullableJSONConsumer([
+            try runGeneratedConsumer([
                 "Models.swift": generator.generateModels(schema), "Decoders.swift": generator.generateDecoders(schema),
                 "Schema.swift": generator.generateSchema(schema), "Client.swift": client,
                 "Main.swift": structuredDefaultInputAssertions,
@@ -246,7 +347,7 @@ final class CodegenTests: XCTestCase {
                 """#
             let schema = try JSONDecoder().decode(LuxoSchema.self, from: Data(raw.utf8))
             let generator = try makeCodegen()
-            try runNullableJSONConsumer([
+            try runGeneratedConsumer([
                 "Models.swift": generator.generateModels(schema), "Schema.swift": generator.generateSchema(schema),
                 "Main.swift": modelPresenceAssertions,
             ])
@@ -320,21 +421,21 @@ final class CodegenTests: XCTestCase {
             """#
         }
 
-        private func runNullableJSONConsumer(_ sources: [String: String]) throws {
+        private func runGeneratedConsumer(_ sources: [String: String]) throws {
             let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".tmp")
-            let directory = root.appendingPathComponent("nullable-json-\(UUID().uuidString)")
+            let directory = root.appendingPathComponent("generated-consumer-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer {
                 if directory.deletingLastPathComponent() == root { try? FileManager.default.removeItem(at: directory) }
             }
             for (name, source) in sources {
-                try source.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
+                try source.write(to: directory.appendingPathComponent(name), atomically: false, encoding: .utf8)
             }
             let objects = try clientObjects()
             XCTAssertFalse(objects.isEmpty)
             let executable = directory.appendingPathComponent("consumer")
             let log = directory.appendingPathComponent("consumer.log")
-            XCTAssertTrue(FileManager.default.createFile(atPath: log.path, contents: nil))
+            try Data().write(to: log)
             let output = try FileHandle(forWritingTo: log)
             defer { try? output.close() }
             let command = Process(); command.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -1006,7 +1107,7 @@ final class CodegenTests: XCTestCase {
                 LuxoParam(
                     id: 9, name: "pageSize", type: "Int", typeName: nil, nullable: false, hasDefault: true,
                     isList: false),
-            ])
+            ], query: .init(filters: [.init(field: "id", type: "Int", operators: ["eq"])], sorters: ["id"]))
         let schema = LuxoSchema(
             models: ["Payload": payload], apis: ["listPayloads": list, "listPayloadPage": page], enums: nil, types: nil)
         let codegen = try makeCodegen()
