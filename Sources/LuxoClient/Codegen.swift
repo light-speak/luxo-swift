@@ -7,7 +7,7 @@ import Foundation
 /// Generates typed Swift client from Luxo schema introspection.
 ///
 /// Usage:
-///   let codegen = LuxoCodegen(endpoint: "http://localhost:4000/luvia", introspectionKey: "KEY")
+///   let codegen = try LuxoCodegen(endpoint: "http://localhost:8080/luvia", introspectionKey: key)
 ///   try await codegen.generate(outputDir: "Sources/Generated", packageName: "LuxoGenerated")
 ///
 /// Generates:
