@@ -46,16 +46,25 @@ Luxo is a **programming language** that compiles to Go — with a built-in API f
 Write `.luxo` files. Get: API server, database layer, client SDKs, migrations, monitoring dashboard. No glue code.
 
 ```luxo
+enum Role { USER ADMIN }
+
 model User @crud {
+  id:       Int @serial
   name:     String @filterable
   email:    String @unique
   password: String @hidden @hash
   role:     Role = Role.USER
-  posts:    [Post]
+  posts:    [Post] @by(id -> authorId)
+}
+
+model Post @crud(only: [list]) {
+  id:       Int @serial
+  authorId: Int @index
+  title:    String
 }
 ```
 
-One file. Zero boilerplate. This generates everything — including the Swift client you're about to use.
+Run `luxo gen` to generate the Go service and schema. Follow the [Swift client generation steps](#code-generation) to start the service with introspection enabled for local development.
 
 ## What Does This Package Do?
 
@@ -66,8 +75,8 @@ One file. Zero boilerplate. This generates everything — including the Swift cl
 │  Your App   │ ──→ │  LuxoClient  │ ──→ │ Luxo Server  │
 │ (SwiftUI)   │     │ URLSession   │     │  (Luvia)     │
 └─────────────┘     └──────────────┘     └──────────────┘
-                     JSON (dev)
-                     Binary (prod, 3x smaller)
+                     JSON by default
+                     Binary via enableBinary()
 ```
 
 ## Typed Binary encoding
@@ -139,27 +148,26 @@ dependencies: [
 ]),
 ```
 
-Or in Xcode: **File → Add Package Dependencies → paste the URL above.**
+In Xcode, choose **File → Add Package Dependencies**, enter the URL above,
+choose **Exact Version** `1.0.0-beta.3`, and add the `LuxoClient` product to your target.
 
 ## Quick Start
+
+For a local service with JSON enabled, create a user with ID `1` and run
+these calls from a Swift executable. Use [Binary mode](#binary-mode) for a
+Binary-only endpoint.
 
 ```swift
 import LuxoClient
 
-let transport = try URLSessionTransport(
-    endpoint: "https://api.example.com/luvia",
-    token: "your-jwt-token",
-    timeout: 30
-)
-transport.onTokenExpired = {
-    // Auto-refresh on 401
-    await refreshToken()
-}
+let transport = try URLSessionTransport(endpoint: "http://localhost:8080/luvia")
 
 let user = try await transport.call("getUser", params: ["id": 1, "$select": "id, name"])
 let posts = try await transport.call(
     "listPosts", params: ["page": 1, "pageSize": 20, "$select": "id, title"]
 )
+print(String(decoding: user.data, as: UTF8.self))
+print(String(decoding: posts.data, as: UTF8.self))
 ```
 
 These examples assume that `getUser` returns a `User` with `id` and `name`, and
@@ -413,19 +421,22 @@ handler type to `@Sendable (TransportPayload) -> Void`; forwarding transports mu
 preserve the received mode rather than infer it from current configuration.
 JSON/Binary wire bytes and numeric ranges are unchanged.
 
-### Binary Mode — 3x Smaller Than JSON
+### Binary Mode
 
-JSON in dev for easy debugging. Switch to binary in prod — same API, zero code changes:
-
-```swift
-transport.setMode(.binary)
-try transport.setSchema(LUXO_SCHEMA) // from codegen; validates IDs before replacing the schema
-```
-
-Generated clients register their schema during throwing initialization:
+The Swift HTTP and WebSocket transports start in JSON mode. The generated
+client registers its schema during initialization. Enable Binary before the
+first request or subscription if your service requires it.
 
 ```swift
 let client = try LuxoGeneratedClient(transport: transport)
+client.enableBinary()
+```
+
+If you call the transport directly, register the generated schema first.
+
+```swift
+try transport.setSchema(LUXO_SCHEMA)
+transport.setMode(.binary)
 ```
 
 HTTP and WebSocket transports reject out-of-range or duplicate IDs before replacing
@@ -447,27 +458,34 @@ transport.onTokenExpired = {
 
 ### Binary Codec
 
-Low-level varint/svarint/fixed64 encoding:
+This example writes a complete payload and reads it back in the same order.
 
 ```swift
+import LuxoClient
+
 var encoder = Encoder()
 encoder.writeVarint(42)
 encoder.writeString("hello")
 encoder.writeSvarint(-100)
-encoder.writeFixed64(3.14)
+try encoder.writeFixed64(3.14)
+encoder.writeBool(false) // absent Int
+encoder.writeBool(true)  // present String
+encoder.writeString("member")
+try encoder.writeArrayHeader(2)
+encoder.writeString("a")
+encoder.writeString("b")
 
 var decoder = Decoder(encoder.data)
-decoder.readVarint()  // 42
-decoder.readString()  // "hello"
-decoder.readSvarint() // -100
-decoder.readFixed64() // 3.14
-
-// Nullable readers
-let maybeInt: Int64? = decoder.readIntPtr()
-let maybeStr: String? = decoder.readStringPtr()
-
-// Array reading
-let items = decoder.readArray { d in d.readString() }
+let count = decoder.readVarint()
+let greeting = decoder.readString()
+let delta = decoder.readSvarint()
+let value = decoder.readFixed64()
+let maybeInt = decoder.readIntPtr()
+let maybeStr = decoder.readStringPtr()
+let items = decoder.readArray { $0.readString() }
+precondition(decoder.error == nil && decoder.remaining == 0)
+precondition(count == 42 && greeting == "hello" && delta == -100 && value == 3.14)
+precondition(maybeInt == nil && maybeStr == "member" && items == ["a", "b"])
 ```
 
 ### Call-site field selection
@@ -515,7 +533,15 @@ the rewrite. Missing or duplicate build commands stop the build.
 
 The legacy `SelectAnalyzer.buildHints()` and `generateHintsFile()` API-wide hints are removed before beta.1. Use the call-site build integration described here; selections from separate calls must not be merged by API name.
 
-The standalone `LuxoAnalyze package` command accepts the same options plus
+Build the standalone `LuxoAnalyze` tool from the matching SDK checkout
+with a supported Swift toolchain and add its build directory to `PATH`.
+
+```sh
+swift build -c release --product LuxoAnalyze
+export PATH="$(swift build -c release --show-bin-path):$PATH"
+```
+
+`LuxoAnalyze package` accepts the same options plus
 `--workspace`; `LuxoAnalyze build --manifest <file> -- <swiftc arguments>` supports
 direct compiler workflows. Executable-product integration is verified on macOS in
 debug and release configurations, including changed field access and exported resources.
@@ -913,7 +939,12 @@ SwiftPM 消费项目。四种通道验证全宽整数、Duration、数组、null
 显式部分选择和 native 流；只使用公开 SDK 接口及严格 Swift 6 编译，不把编译器放入消费者
 运行时。核心 CI 有同样的跨仓库步骤，联动修改需要先提供兼容 Swift revision。
 
-Run from the core checkout / 从核心仓库根目录运行：
+From the matching core checkout, use a Go workspace that includes the core
+and its adapters. For a standalone checkout without `go.work`, run
+`sh scripts/setup-modules.sh .` once before the interoperability check.
+
+在同版本的核心仓库中运行，Go 工作区需要包含核心和适配器。独立检出的仓库若没有
+`go.work`，先执行 `sh scripts/setup-modules.sh .`。
 
 ```sh
 LUXO_SWIFT_PATH=/path/to/luxo-swift go run ./tests/sdk-interop -run -- bash tests/sdk-interop/swift/run.sh
