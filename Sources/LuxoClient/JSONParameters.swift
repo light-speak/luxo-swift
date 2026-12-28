@@ -143,6 +143,9 @@ struct JSONParameterPlan: Sendable {
                 if case .object(let index) = definition { kind = .sealed(index) } else { kind = definition }
             } else if type == "Model" {
                 kind = object(name ?? "<unknown>")
+            } else if type == "Enum" {
+                // Enum is a wire kind here, even if an object is declared with that name.
+                return nil
             } else if let modelName = name ?? type, types[modelName] != nil || type == nil {
                 kind = object(modelName)
             } else if type == nil {
