@@ -41,7 +41,6 @@ enum SwiftEnumCodegen {
         }
         for (key, api) in schema.apis {
             try validateName(key, api.name)
-            guard api.returnType != "Enum" else { throw invalid("API \(api.name) requires a named enum return") }
             try validateReturnType(api, schema: schema)
             var names = Set<String>()
             for param in api.params ?? [] {

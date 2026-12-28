@@ -104,6 +104,32 @@ final class SealedCodegenTests: XCTestCase {
         }
     }
 
+    func testEnumFieldsStayScalarsBesideAnObjectNamedEnum() throws {
+        let types: [String: [String: APISchema.SelectionFieldSchema]] = [
+            "Enum": ["count": .init(fieldID: 1, type: "Int")],
+            "Payload": [
+                "state": .init(fieldID: 1, type: "Enum", nullable: true),
+                "states": .init(fieldID: 2, type: "Enum", isList: true),
+                "object": .init(fieldID: 3, typeName: "Enum", type: "Model"),
+                "text": .init(fieldID: 4, type: "String"),
+            ],
+        ]
+        let params = [APISchema.ParamSchema(fieldID: 1, name: "input", type: "Model", typeName: "Payload")]
+        let plan = try XCTUnwrap(JSONParameterPlan(params: params, types: types))
+        var writer = JSONWriter()
+        try plan.writeJSON(
+            .object([
+                "state": .string("OPEN"), "states": .array([.string("CLOSED"), .string("OPEN")]),
+                "object": .object(["count": .int(7)]), "text": .string("OPEN"),
+            ]),
+            named: "input", to: &writer)
+        let output = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(writer.bytes)) as? [String: Any])
+        XCTAssertEqual(output["state"] as? String, "OPEN")
+        XCTAssertEqual(output["states"] as? [String], ["CLOSED", "OPEN"])
+        XCTAssertEqual((output["object"] as? [String: Int])?["count"], 7)
+        XCTAssertEqual(output["text"] as? String, "OPEN")
+    }
+
     func testSealedJSONShapeIsClosedBeforeCodableMaterialization() throws {
         let types: [String: [String: APISchema.SelectionFieldSchema]] = [
             "@sealed:Outcome": [

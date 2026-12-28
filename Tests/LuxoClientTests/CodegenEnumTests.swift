@@ -81,6 +81,28 @@ final class CodegenEnumTests: XCTestCase {
         XCTAssertFalse(client.contains("return ()"))
     }
 
+    func testDeclaredEnumUsesTheSameTypeForInputAndBothResponseModes() async throws {
+        let output = ".tmp/codegen-declared-enum-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: output) }
+        let body = #"""
+            {"models":{},"enums":{"Enum":{"name":"Enum","values":["Ready"]}},
+             "apis":{"read":{"id":1,"name":"read","module":"test","returnType":"Enum","returnList":true,
+                "params":[{"id":1,"name":"input","type":"Enum","typeName":"Enum"}]}}}
+            """#
+        let generator = try LuxoCodegen(endpoint: "https://example.com/luvia", introspectionKey: "test") { request in
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: XCTUnwrap(request.url), statusCode: 200, httpVersion: "HTTP/2", headerFields: nil))
+            return (Data(body.utf8), response)
+        }
+        try await generator.generate(outputDir: output)
+        let client = try String(contentsOfFile: "\(output)/Client.swift", encoding: .utf8)
+        XCTAssertTrue(client.contains("read(input: Enum) async throws -> [Enum]"))
+        XCTAssertTrue(client.contains("encoder.writeString(value.rawValue)"))
+        XCTAssertTrue(client.contains("Enum(rawValue: decoder.readString())"))
+        XCTAssertTrue(client.contains("decodeLuxoJSONResponse([Enum].self"))
+    }
+
     func testUnknownEnumGenerationRetainsRawStringsAndExactMatching() throws {
         let schema = LuxoSchema(
             models: [:], apis: [:],
